@@ -254,19 +254,23 @@ export default function App() {
     if (!portfolioAddress || launches.length === 0) return
     setPfState('loading')
     try {
-      const [pf, hist] = await Promise.all([
-        readPortfolio(portfolioAddress as Address, launches),
-        readSwapHistory(portfolioAddress as Address, launches),
-      ])
+      // Balances/holdings first (fast multicall) — history scan is slow and
+      // must never block the portfolio from showing.
+      const pf = await readPortfolio(portfolioAddress as Address, launches)
       setPortfolio(pf)
-      setHistory(hist.items)
-      setHistoryFloor(hist.scannedToBlock)
       setPfState('live')
       setPfNote('')
     } catch (e) {
       setPfState('error')
       setPfNote(friendlyError(e))
+      return
     }
+    readSwapHistory(portfolioAddress as Address, launches)
+      .then((hist) => {
+        setHistory(hist.items)
+        setHistoryFloor(hist.scannedToBlock)
+      })
+      .catch(() => { /* history is best-effort; portfolio already shown */ })
   }, [portfolioAddress, launches])
 
   useEffect(() => {
@@ -949,7 +953,7 @@ export default function App() {
                   </div>
                 )}
                 {execResult && (
-                  <div className="result-card">
+                  <div className="result-card" ref={(el) => el?.scrollIntoView({ behavior: 'smooth', block: 'center' })}>
                     <div className="result-head">✓ Swap result</div>
                     <b>{execResult.summary}</b>
                     {execResult.detail && <div className="small">{execResult.detail}</div>}
@@ -1107,8 +1111,19 @@ export default function App() {
               Curves trade WETH. If you only hold ETH, wrap it 1:1 here (canonical WETH contract, you sign,
               simulated first). Sell proceeds arrive as WETH — unwrap back to ETH any time.
             </p>
+            {portfolio && (
+              <p className="small">Balance: {fmt(portfolio.eth, 18)} ETH · {fmt(portfolio.weth, 18)} WETH</p>
+            )}
             <div className="amount-row">
               <input value={wrapAmount} onChange={(e) => setWrapAmount(e.target.value)} inputMode="decimal" />
+              <button className="btn secondary" disabled={!portfolio} title="All ETH except a gas reserve"
+                onClick={() => portfolio && setWrapAmount(formatUnits(portfolio.eth > MAX_ETH_GAS_RESERVE ? portfolio.eth - MAX_ETH_GAS_RESERVE : 0n, 18))}>
+                MAX ETH
+              </button>
+              <button className="btn secondary" disabled={!portfolio} title="All WETH"
+                onClick={() => portfolio && setWrapAmount(formatUnits(portfolio.weth, 18))}>
+                MAX WETH
+              </button>
             </div>
             <div className="exec-actions">
               <button className="btn" disabled={!wallet || wrapBusy} onClick={() => { try { void doWrap('wrap', parseUnits(wrapAmount || '0', 18)) } catch { showToast('Enter a valid amount.') } }}>

@@ -501,39 +501,54 @@ export async function readSwapHistory(
   const head = await publicClient.getBlockNumber()
   const floor = head > maxBlocks ? head - maxBlocks : 0n
   const items: SwapHistoryItem[] = []
-  let to = head
-  while (to > floor) {
-    const from = to - 9999n > floor ? to - 9999n : floor
-    const logs = await publicClient.getLogs({
-      address: launches.map((l) => l.curve),
-      event: swapEvent,
-      args: { trader: owner },
-      fromBlock: from,
-      toBlock: to,
-    })
-    for (const log of logs) {
-      const launch = byCurve.get(log.address.toLowerCase())
-      if (!launch || !log.transactionHash) continue
-      const a = log.args as {
-        baseForQuote: boolean
-        amountIn: bigint
-        amountOut: bigint
-        fee: bigint
-        amountLeft: bigint
-      }
-      items.push({
-        hash: log.transactionHash,
-        blockNumber: log.blockNumber ?? 0n,
-        launch,
-        side: a.baseForQuote ? 'sell' : 'buy',
-        amountIn: a.amountIn,
-        amountOut: a.amountOut,
-        fee: a.fee,
-        amountLeft: a.amountLeft,
-      })
+  // Parallel waves of 10 chunks (100k blocks) instead of sequential.
+  let waveTop = head
+  while (waveTop > floor) {
+    const ranges: { from: bigint; to: bigint }[] = []
+    let to = waveTop
+    for (let i = 0; i < 10 && to > floor; i++) {
+      const from = to - 9999n > floor ? to - 9999n : floor
+      ranges.push({ from, to })
+      if (from === floor) break
+      to = from - 1n
     }
-    if (from === floor) break
-    to = from - 1n
+    const results = await Promise.all(
+      ranges.map((r) =>
+        publicClient.getLogs({
+          address: launches.map((l) => l.curve),
+          event: swapEvent,
+          args: { trader: owner },
+          fromBlock: r.from,
+          toBlock: r.to,
+        }).catch(() => []),
+      ),
+    )
+    for (const logs of results) {
+      for (const log of logs) {
+        const launch = byCurve.get(log.address.toLowerCase())
+        if (!launch || !log.transactionHash) continue
+        const a = log.args as {
+          baseForQuote: boolean
+          amountIn: bigint
+          amountOut: bigint
+          fee: bigint
+          amountLeft: bigint
+        }
+        items.push({
+          hash: log.transactionHash,
+          blockNumber: log.blockNumber ?? 0n,
+          launch,
+          side: a.baseForQuote ? 'sell' : 'buy',
+          amountIn: a.amountIn,
+          amountOut: a.amountOut,
+          fee: a.fee,
+          amountLeft: a.amountLeft,
+        })
+      }
+    }
+    const lowest = ranges[ranges.length - 1].from
+    if (lowest === floor) break
+    waveTop = lowest - 1n
   }
   items.sort((a, b) => Number(b.blockNumber - a.blockNumber))
   return { items, scannedToBlock: floor }
