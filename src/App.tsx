@@ -1,0 +1,967 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { formatUnits, isAddress, parseUnits, type Address, type Hex } from 'viem'
+import {
+  classifyAmmoraV4ExactInputFill,
+  decodeNativeSourceSwapReceipt,
+  parseAmmoraV4SwapReceipt,
+  planERC20Approvals,
+  planNativeCurveSwap,
+  resolveNativeSourceRoute,
+  type AmmoraV4ExactInputFill,
+  type AmmoraV4ExactInputQuote,
+  type NativeSourceRoute,
+} from '@ammora-protocol/sdk'
+import {
+  BUILDER_WALLET,
+  CHAIN_ID,
+  CHAIN_NAME,
+  FACTORY,
+  SDK_VERSION,
+  WETH,
+  curveClient,
+  discoverLaunches,
+  explorerAddress,
+  explorerTx,
+  fmt,
+  graduationPct,
+  loadCurveByAddress,
+  publicClient,
+  readBalances,
+  safetyFlags,
+  shortAddr,
+  statusExplanation,
+  statusLabel,
+  type Launch,
+} from './lib/ammora'
+import { connectWallet, friendlyError, simulateAndSend, waitForSuccess, type PreparedTx } from './lib/wallet'
+
+type Side = 'buy' | 'sell'
+type PayAsset = 'ETH' | 'WETH'
+type SortMode = 'graduation' | 'newest' | 'reserve'
+type View = 'trade' | 'radar' | 'details' | 'learn'
+type ExecStep =
+  | 'idle' | 'planning' | 'approving' | 'waiting-approval' | 'replanning'
+  | 'simulating' | 'awaiting-signature' | 'confirming' | 'done' | 'error'
+
+interface QuoteState {
+  quote: AmmoraV4ExactInputQuote
+  fill: AmmoraV4ExactInputFill
+  /** Small-trade quote used as a spot-price estimate (labelled as estimate). */
+  spotQuote: AmmoraV4ExactInputQuote | null
+  amountIn: bigint
+  side: Side
+}
+
+interface ExecResult {
+  hash: Hex
+  summary: string
+  detail?: string
+}
+
+const DEADLINE_SECONDS = 1200
+const NATIVE_GAS_RESERVE = 200_000_000_000_000n // 0.0002 ETH kept for gas on native buys
+const MAX_ETH_GAS_RESERVE = 1_000_000_000_000_000n // 0.001 ETH kept back on MAX
+
+function fmtPrice(p: number): string {
+  if (!isFinite(p) || p === 0) return '—'
+  if (p >= 0.001) return p.toPrecision(4)
+  return p.toExponential(3)
+}
+
+export default function App() {
+  const [launches, setLaunches] = useState<Launch[]>([])
+  const [loadState, setLoadState] = useState<'loading' | 'live' | 'error'>('loading')
+  const [loadNote, setLoadNote] = useState('Scanning LaunchCreated logs from the Ammora V4 factory…')
+  const [selectedCurve, setSelectedCurve] = useState<string>('')
+  const [search, setSearch] = useState('')
+  const [sortMode, setSortMode] = useState<SortMode>('graduation')
+  const [paste, setPaste] = useState('')
+  const [pasteErr, setPasteErr] = useState('')
+  const [view, setView] = useState<View>('trade')
+
+  const [wallet, setWallet] = useState<Address | ''>('')
+  const [balances, setBalances] = useState<{ eth: bigint; weth: bigint; token: bigint } | null>(null)
+
+  const [side, setSide] = useState<Side>('buy')
+  const [payAsset, setPayAsset] = useState<PayAsset>('ETH')
+  const [amount, setAmount] = useState('0.01')
+  const [slippage, setSlippage] = useState('1')
+
+  const [quoteState, setQuoteState] = useState<QuoteState | null>(null)
+  const [quoteErr, setQuoteErr] = useState('')
+  const [quoting, setQuoting] = useState(false)
+  const [route, setRoute] = useState<NativeSourceRoute | 'loading' | null>(null)
+  const [canonicalPool, setCanonicalPool] = useState<string>('')
+
+  const [execStep, setExecStep] = useState<ExecStep>('idle')
+  const [execLog, setExecLog] = useState<string[]>([])
+  const [execResult, setExecResult] = useState<ExecResult | null>(null)
+  const [toast, setToast] = useState('')
+  const quoteSeq = useRef(0)
+
+  const showToast = (m: string) => {
+    setToast(m)
+    setTimeout(() => setToast(''), 6000)
+  }
+  const log = (m: string) => setExecLog((prev) => [...prev, m])
+
+  const selected = useMemo(
+    () => launches.find((l) => l.curve.toLowerCase() === selectedCurve.toLowerCase()),
+    [launches, selectedCurve],
+  )
+  const trading = selected?.statusCode === 1
+  const nativeAvailable = !!route && route !== 'loading' && !!route.route
+  const effectivePayAsset: PayAsset = nativeAvailable ? payAsset : 'WETH'
+  const inDecimals = side === 'buy' ? 18 : (selected?.decimals ?? 18)
+  const outDecimals = side === 'buy' ? (selected?.decimals ?? 18) : 18
+  const inSymbol = side === 'buy' ? effectivePayAsset : (selected?.symbol ?? 'TOKEN')
+  const outSymbol = side === 'buy' ? (selected?.symbol ?? 'TOKEN') : effectivePayAsset
+  const slippageBps = useMemo(() => {
+    const n = Number(slippage)
+    return isFinite(n) && n >= 0 && n <= 20 ? Math.round(n * 100) : 100
+  }, [slippage])
+  const minOut = quoteState
+    ? (quoteState.quote.amountOut * BigInt(10000 - slippageBps)) / 10000n
+    : 0n
+
+  const sortedLaunches = useMemo(() => {
+    const q = search.trim().toLowerCase()
+    const filtered = launches.filter(
+      (l) =>
+        !q ||
+        l.name.toLowerCase().includes(q) ||
+        l.symbol.toLowerCase().includes(q) ||
+        l.curve.toLowerCase().includes(q) ||
+        l.token.toLowerCase().includes(q),
+    )
+    const arr = [...filtered]
+    if (sortMode === 'graduation') arr.sort((a, b) => graduationPct(b) - graduationPct(a))
+    if (sortMode === 'newest') arr.sort((a, b) => Number(b.blockNumber - a.blockNumber))
+    if (sortMode === 'reserve') arr.sort((a, b) => (b.quoteReserve > a.quoteReserve ? 1 : -1))
+    return arr
+  }, [launches, search, sortMode])
+
+  const selectCurve = useCallback((curve: string) => {
+    setSelectedCurve(curve)
+    setView('trade')
+    setQuoteState(null)
+    setQuoteErr('')
+    setExecResult(null)
+    setExecLog([])
+    setExecStep('idle')
+    const url = new URL(window.location.href)
+    url.searchParams.set('curve', curve)
+    window.history.replaceState(null, '', url.toString())
+  }, [])
+
+  const load = useCallback(async () => {
+    setLoadState('loading')
+    try {
+      const { launches: found, sourceNote } = await discoverLaunches(36, 160, (c, f) =>
+        setLoadNote(
+          c === 0
+            ? 'Asking the Ammora Data API for launches (7s timeout, log-scan fallback)…'
+            : `Log-scan fallback: ${c} chunks of 10k blocks, ${f} launches found…`,
+        ),
+      )
+      if (found.length === 0) throw new Error('No launches found via Data API or log scan.')
+      setLaunches(found)
+      setLoadState('live')
+      setLoadNote(sourceNote)
+      const deep = new URLSearchParams(window.location.search).get('curve')
+      if (deep && isAddress(deep)) {
+        const hit = found.find((l) => l.curve.toLowerCase() === deep.toLowerCase())
+        if (hit) {
+          setSelectedCurve(hit.curve)
+          return
+        }
+        try {
+          const extra = await loadCurveByAddress(deep)
+          setLaunches((prev) => [extra, ...prev])
+          setSelectedCurve(extra.curve)
+          return
+        } catch {
+          showToast('Deep-link curve could not be read as an Ammora V4 curve — showing the radar instead.')
+        }
+      }
+      // Default: the trading curve closest to graduation (the radar's point).
+      const best = [...found]
+        .filter((l) => l.statusCode === 1)
+        .sort((a, b) => graduationPct(b) - graduationPct(a))[0]
+      setSelectedCurve((best ?? found[0]).curve)
+    } catch (e) {
+      setLoadState('error')
+      setLoadNote(`Live discovery failed: ${friendlyError(e)}`)
+    }
+  }, [])
+
+  useEffect(() => {
+    void load()
+  }, [load])
+
+  // Native route resolution per selected curve (read on-chain, never assumed).
+  useEffect(() => {
+    if (!selected) return
+    let cancelled = false
+    setRoute('loading')
+    setCanonicalPool('')
+    ;(async () => {
+      try {
+        const head = await publicClient.getBlockNumber()
+        const found = await resolveNativeSourceRoute(
+          publicClient,
+          { sourceFactory: FACTORY, curve: selected.curve },
+          head,
+        )
+        if (!cancelled) setRoute(found)
+      } catch (e) {
+        if (!cancelled) setRoute({ route: null, reason: `Route check failed: ${friendlyError(e)}` })
+      }
+      try {
+        const state = await curveClient(selected.curve).getState()
+        if (!cancelled && state.canonicalPool && !/^0x0+$/.test(state.canonicalPool)) {
+          setCanonicalPool(state.canonicalPool)
+        }
+        if (!cancelled) {
+          setLaunches((prev) =>
+            prev.map((l) =>
+              l.curve === selected.curve
+                ? {
+                    ...l,
+                    statusCode: state.status,
+                    quoteReserve: state.quoteReserve,
+                    baseReserve: state.baseReserve,
+                    feeBps: state.currentFeeBps,
+                    migrationQuoteThreshold: state.migrationQuoteThreshold,
+                    migrationBaseThreshold: state.migrationBaseThreshold,
+                  }
+                : l,
+            ),
+          )
+        }
+      } catch {
+        /* list reads already shown; state refresh is best-effort */
+      }
+    })()
+    return () => {
+      cancelled = true
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedCurve])
+
+  const refreshBalances = useCallback(async () => {
+    if (!wallet || !selected) return
+    try {
+      setBalances(await readBalances(wallet, selected.token))
+    } catch {
+      /* balances are display-only */
+    }
+  }, [wallet, selected])
+
+  useEffect(() => {
+    void refreshBalances()
+  }, [refreshBalances])
+
+  // Debounced live quote via the SDK curve client.
+  const fetchQuote = useCallback(async () => {
+    if (!selected || !trading) return
+    let amountIn: bigint
+    try {
+      amountIn = parseUnits(amount || '0', inDecimals)
+    } catch {
+      setQuoteErr('Enter a valid amount.')
+      setQuoteState(null)
+      return
+    }
+    if (amountIn <= 0n) {
+      setQuoteState(null)
+      setQuoteErr('')
+      return
+    }
+    const seq = ++quoteSeq.current
+    setQuoting(true)
+    try {
+      const client = curveClient(selected.curve)
+      const baseForQuote = side === 'sell'
+      const quote = await client.quoteExactInput(amountIn, baseForQuote)
+      const fill = classifyAmmoraV4ExactInputFill(quote, baseForQuote)
+      // Spot estimate: a 1/1000-size trade on the same curve (labelled estimate).
+      let spotQuote: AmmoraV4ExactInputQuote | null = null
+      const small = amountIn / 1000n
+      if (small > 0n) {
+        spotQuote = await client.quoteExactInput(small, baseForQuote).catch(() => null)
+      }
+      if (seq !== quoteSeq.current) return
+      setQuoteState({ quote, fill, spotQuote, amountIn, side })
+      setQuoteErr('')
+    } catch (e) {
+      if (seq !== quoteSeq.current) return
+      setQuoteState(null)
+      setQuoteErr(`Quote failed: ${friendlyError(e)}`)
+    } finally {
+      if (seq === quoteSeq.current) setQuoting(false)
+    }
+  }, [selected, trading, amount, inDecimals, side])
+
+  useEffect(() => {
+    const t = setTimeout(() => void fetchQuote(), 500)
+    return () => clearTimeout(t)
+  }, [fetchQuote])
+
+  async function onConnect() {
+    try {
+      const a = await connectWallet()
+      setWallet(a)
+      showToast(
+        a.toLowerCase() === BUILDER_WALLET.toLowerCase()
+          ? `Builder wallet connected: ${shortAddr(a)}`
+          : `Connected ${shortAddr(a)} on ${CHAIN_NAME}`,
+      )
+    } catch (e) {
+      showToast(friendlyError(e))
+    }
+  }
+
+  async function onPasteCurve() {
+    setPasteErr('')
+    try {
+      const extra = await loadCurveByAddress(paste.trim())
+      setLaunches((prev) => [extra, ...prev.filter((l) => l.curve !== extra.curve)])
+      selectCurve(extra.curve)
+      setPaste('')
+      showToast(`Loaded ${extra.name} (${extra.symbol}) — ${statusLabel(extra.statusCode)}`)
+    } catch (e) {
+      setPasteErr(`Not a readable Ammora V4 curve: ${friendlyError(e)}`)
+    }
+  }
+
+  function onMax() {
+    if (!balances || !selected) return
+    if (side === 'sell') {
+      setAmount(formatUnits(balances.token, selected.decimals))
+    } else if (effectivePayAsset === 'ETH') {
+      const usable = balances.eth > MAX_ETH_GAS_RESERVE ? balances.eth - MAX_ETH_GAS_RESERVE : 0n
+      setAmount(formatUnits(usable, 18))
+    } else {
+      setAmount(formatUnits(balances.weth, 18))
+    }
+  }
+
+  /** Build a fresh execution plan (native router or WETH-direct). */
+  async function buildPlan(amountIn: bigint, fill: AmmoraV4ExactInputFill) {
+    if (!selected || !wallet) throw new Error('Connect your wallet first.')
+    const deadline = BigInt(Math.floor(Date.now() / 1000) + DEADLINE_SECONDS)
+    const client = curveClient(selected.curve)
+    if (effectivePayAsset === 'ETH') {
+      if (!route || route === 'loading' || !route.route) {
+        throw new Error('No native ETH route for this curve — switch to WETH.')
+      }
+      const plan = await planNativeCurveSwap(publicClient, client, {
+        route: route.route,
+        sourceFactory: FACTORY,
+        curve: selected.curve,
+        baseToken: route.baseToken,
+        side,
+        amount: amountIn,
+        slippageBps,
+        // Partial fill ONLY when the SDK classifier says graduation-boundary.
+        allowPartialFill: fill.allowPartialFill,
+        caller: wallet,
+        recipient: wallet,
+        deadline,
+        nativeGasReserve: side === 'buy' ? NATIVE_GAS_RESERVE : undefined,
+      })
+      return {
+        kind: 'native' as const,
+        tx: plan.transaction as PreparedTx,
+        approvals: plan.approvals,
+        quote: plan.quote,
+        expected: plan.expected,
+      }
+    }
+    const plan = await client.planSwapExactInput({
+      includedAmountIn: amountIn,
+      baseForQuote: side === 'sell',
+      allowPartialFill: fill.allowPartialFill,
+      slippageBps,
+      recipient: wallet,
+      deadline,
+    })
+    const approvals = await planERC20Approvals(publicClient, wallet, [plan.approvalRequirement])
+    return {
+      kind: 'weth' as const,
+      tx: plan.transaction as PreparedTx,
+      approvals,
+      quote: plan.quote,
+      expected: null,
+    }
+  }
+
+  async function executeSwap() {
+    if (!selected || !wallet || !quoteState) return
+    const { fill, amountIn } = quoteState
+    if (fill.kind === 'terminal-dust' || fill.kind === 'partial') {
+      showToast('This quote cannot be sent safely — see the fill explanation under the quote.')
+      return
+    }
+    setExecLog([])
+    setExecResult(null)
+    try {
+      setExecStep('planning')
+      log(`Planning ${side} via ${effectivePayAsset === 'ETH' ? 'native ETH router' : 'WETH directly on the curve'}…`)
+      let plan = await buildPlan(amountIn, fill)
+
+      // Exact-amount approvals only, in SDK-planned order (reset-to-zero first if flagged).
+      for (const approval of plan.approvals) {
+        for (const tx of approval.transactions) {
+          setExecStep('approving')
+          log(
+            `Approval needed: exactly ${fmt(approval.requirement.amount, side === 'buy' ? 18 : selected.decimals)} ${inSymbol} to ${shortAddr(approval.requirement.spender)}${approval.requirement.resetToZero ? ' (reset-to-zero first, per token requirement)' : ''}. Confirm in your wallet — never unlimited.`,
+          )
+          const hash = await simulateAndSend(wallet, tx as PreparedTx)
+          setExecStep('waiting-approval')
+          log(`Approval sent: ${hash} — waiting for confirmation…`)
+          await waitForSuccess(hash)
+          log('Approval confirmed.')
+        }
+      }
+      if (plan.approvals.every((a) => a.transactions.length === 0)) {
+        log('Allowance already sufficient — no approval transaction needed.')
+      }
+
+      // Re-plan fresh immediately before the swap signature and re-classify.
+      setExecStep('replanning')
+      log('Re-planning with a fresh quote immediately before signing…')
+      const freshQuote = await curveClient(selected.curve).quoteExactInput(amountIn, side === 'sell')
+      const freshFill = classifyAmmoraV4ExactInputFill(freshQuote, side === 'sell')
+      if (freshFill.kind === 'terminal-dust' || freshFill.kind === 'partial') {
+        throw new Error(
+          `Fresh quote is now "${freshFill.kind}" — not sending. ${freshFill.kind === 'partial' ? 'Try a smaller amount.' : 'The curve is at its terminal boundary; wait for migration.'}`,
+        )
+      }
+      plan = await buildPlan(amountIn, freshFill)
+      log(
+        `Fresh quote: receive ≈ ${fmt(plan.quote.amountOut, outDecimals)} ${outSymbol}, min out ${fmt(plan.quote.minimumAmountOut, outDecimals)} after ${slippage}% slippage${freshFill.kind === 'graduation-boundary' ? `, refund ≈ ${fmt(freshFill.refundableAmountIn, inDecimals)} ${inSymbol} unfilled at the graduation boundary` : ''}.`,
+      )
+
+      setExecStep('simulating')
+      log('Simulating the exact transaction (eth_call) before asking for your signature…')
+      setExecStep('awaiting-signature')
+      const hash = await simulateAndSend(wallet, plan.tx)
+      setExecStep('confirming')
+      log(`Swap sent: ${hash} — waiting for confirmation…`)
+      const receipt = await waitForSuccess(hash)
+
+      let summary = `Swap confirmed in block ${receipt.blockNumber.toString()}.`
+      let detail: string | undefined
+      if (plan.kind === 'native' && plan.expected) {
+        const decoded = decodeNativeSourceSwapReceipt(receipt, plan.expected)
+        if (decoded) {
+          summary = `Received ${fmt(decoded.amountOut, outDecimals)} ${outSymbol} for ${fmt(decoded.amountIn, inDecimals)} ${inSymbol}${decoded.refund > 0n ? `, refunded ${fmt(decoded.refund, inDecimals)} ${inSymbol}` : ''}.`
+        } else {
+          detail = 'Receipt confirmed, but the router event did not match the reviewed expectation — verify amounts on the explorer before trading again.'
+        }
+      } else {
+        try {
+          const parsed = parseAmmoraV4SwapReceipt(receipt, selected.curve, {
+            trader: wallet,
+            recipient: wallet,
+            baseForQuote: side === 'sell',
+            requestedAmountIn: amountIn,
+            minimumAmountOut: plan.quote.minimumAmountOut,
+          })
+          summary = `Received ${fmt(parsed.amountOut, outDecimals)} ${outSymbol}; consumed ${fmt(parsed.consumedAmountIn, inDecimals)} ${inSymbol}${parsed.amountLeft > 0n ? `, returned ${fmt(parsed.amountLeft, inDecimals)} ${inSymbol} unfilled` : ''}; fee ${fmt(parsed.fee, inDecimals)} ${inSymbol}.`
+        } catch {
+          detail = 'Receipt confirmed, but the curve Swap event could not be reconciled with the plan — verify amounts on the explorer.'
+        }
+      }
+      setExecResult({ hash, summary, detail })
+      setExecStep('done')
+      log(summary)
+      await refreshBalances()
+      void load()
+      void fetchQuote()
+    } catch (e) {
+      setExecStep('error')
+      log(`Stopped: ${friendlyError(e)}`)
+    }
+  }
+
+  async function executeMigrate() {
+    if (!selected || !wallet) return
+    setExecLog([])
+    setExecResult(null)
+    try {
+      setExecStep('planning')
+      log('Planning permissionless migrate() via the SDK curve client…')
+      const plan = await curveClient(selected.curve).planMigrate()
+      setExecStep('simulating')
+      log('Simulating migrate() before asking for your signature…')
+      setExecStep('awaiting-signature')
+      const hash = await simulateAndSend(wallet, plan.transaction as PreparedTx)
+      setExecStep('confirming')
+      log(`migrate() sent: ${hash} — waiting for confirmation…`)
+      const receipt = await waitForSuccess(hash)
+      const state = await curveClient(selected.curve).getState().catch(() => null)
+      const pool = state?.canonicalPool && !/^0x0+$/.test(state.canonicalPool) ? state.canonicalPool : ''
+      if (pool) setCanonicalPool(pool)
+      setExecResult({
+        hash,
+        summary: `Migration confirmed in block ${receipt.blockNumber.toString()}.${pool ? ` Canonical ARL pool: ${pool}` : ' Canonical pool not readable yet — refresh in a moment.'}`,
+      })
+      setExecStep('done')
+      void load()
+    } catch (e) {
+      setExecStep('error')
+      log(`Stopped: ${friendlyError(e)}`)
+    }
+  }
+
+  const busy = !['idle', 'done', 'error'].includes(execStep)
+  const fillBlocked = quoteState && (quoteState.fill.kind === 'terminal-dust' || quoteState.fill.kind === 'partial')
+
+  // Slip visualizer math (estimates from SDK quotes; quote numbers authoritative).
+  const slip = useMemo(() => {
+    if (!quoteState || !selected) return null
+    const { quote, spotQuote, fill } = quoteState
+    const consumed = fill.consumedAmountIn
+    if (consumed === 0n || quote.amountOut === 0n) return null
+    const inHuman = Number(formatUnits(consumed, inDecimals))
+    const outHuman = Number(formatUnits(quote.amountOut, outDecimals))
+    if (!inHuman || !outHuman) return null
+    // Price in ETH/WETH per token, both directions.
+    const effective = side === 'buy' ? inHuman / outHuman : outHuman / inHuman
+    let spot: number | null = null
+    if (spotQuote && spotQuote.amountOut > 0n) {
+      const sIn = Number(formatUnits(spotQuote.amountIn - spotQuote.amountLeft, inDecimals))
+      const sOut = Number(formatUnits(spotQuote.amountOut, outDecimals))
+      if (sIn && sOut) spot = side === 'buy' ? sIn / sOut : sOut / sIn
+    }
+    const impactPct =
+      spot && spot > 0 ? (side === 'buy' ? (effective / spot - 1) * 100 : (1 - effective / spot) * 100) : null
+    return { effective, spot, impactPct }
+  }, [quoteState, selected, inDecimals, outDecimals, side])
+
+  const gradAfter = useMemo(() => {
+    if (!selected || !quoteState) return null
+    const delta =
+      side === 'buy'
+        ? quoteState.fill.consumedAmountIn - quoteState.quote.fee
+        : -(quoteState.quote.amountOut + quoteState.quote.fee)
+    const after = selected.quoteReserve + delta
+    return {
+      before: graduationPct(selected),
+      after: graduationPct({ quoteReserve: after > 0n ? after : 0n, migrationQuoteThreshold: selected.migrationQuoteThreshold }),
+    }
+  }, [selected, quoteState, side])
+
+  return (
+    <div className="wrap" data-view={view}>
+      <header className="top">
+        <div className="brand">
+          <div className="logo" aria-hidden>≋</div>
+          <div>
+            <h1>Slipstream</h1>
+            <div className="sub">See your slip. Trade the graduation.</div>
+            <div className="sub small">An exchange on GIWA Sepolia, built with the Ammora SDK</div>
+          </div>
+        </div>
+        <div className="head-actions">
+          <span className="badge">Chain {CHAIN_ID}</span>
+          <span className="badge warn">TESTNET ONLY</span>
+          <span className="badge">SDK {SDK_VERSION}</span>
+          {wallet ? (
+            <span className="badge good" title={wallet}>
+              {shortAddr(wallet)}
+              {wallet.toLowerCase() === BUILDER_WALLET.toLowerCase() ? ' · builder wallet' : ''}
+            </span>
+          ) : (
+            <button className="btn" onClick={() => void onConnect()}>Connect wallet</button>
+          )}
+        </div>
+      </header>
+
+      <nav className="view-nav" aria-label="Slipstream sections">
+        {(
+          [
+            ['trade', 'Trade'],
+            ['radar', 'Graduation Radar'],
+            ['details', 'Curve details'],
+            ['learn', 'How it works'],
+          ] as [View, string][]
+        ).map(([k, label]) => (
+          <button key={k} className={view === k ? 'on' : ''} onClick={() => setView(k)}>
+            {label}
+          </button>
+        ))}
+      </nav>
+
+      <div className="alert beta-alert" style={{ margin: '10px 0 16px' }}>
+        <b>Beta / pre-audit testnet software.</b> GIWA Sepolia only — test assets have no real value.
+        Slipstream never asks for a seed phrase or private key, never requests unlimited approvals, and
+        never sends anything without your wallet confirmation. Quotes are live SDK reads; a trade counts
+        only when its transaction confirms on-chain.
+      </div>
+
+      <main className="layout">
+        <aside className="card radar">
+          <div className="radar-head">
+            <h2>Graduation Radar</h2>
+            <button className="btn secondary small-btn" onClick={() => void load()}>↻ Refresh</button>
+          </div>
+          <p className="small">{loadNote}</p>
+          <input
+            className="search"
+            placeholder="Search name, symbol, or address…"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+          />
+          <div className="tabs">
+            {(
+              [
+                ['graduation', 'Closest to graduation'],
+                ['newest', 'Newest'],
+                ['reserve', 'Largest reserve'],
+              ] as [SortMode, string][]
+            ).map(([k, label]) => (
+              <button key={k} className={`tab ${sortMode === k ? 'on' : ''}`} onClick={() => setSortMode(k)}>
+                {label}
+              </button>
+            ))}
+          </div>
+          {loadState === 'loading' && <p>Loading live launches…</p>}
+          {loadState === 'error' && <div className="alert bad">Discovery failed. Check the RPC and refresh — no fake listings are shown.</div>}
+          <div className="token-list">
+            {sortedLaunches.map((l) => {
+              const pct = graduationPct(l)
+              const near = l.statusCode === 1 && pct >= 80
+              const flags = safetyFlags(l)
+              return (
+                <button
+                  key={l.curve}
+                  className={`token-row ${selected?.curve === l.curve ? 'selected' : ''} ${near ? 'near' : ''} ${l.statusCode === 2 ? 'ready' : ''}`}
+                  onClick={() => selectCurve(l.curve)}
+                >
+                  <span className="token-main">
+                    <b>{l.name}</b> <span className="badge">{l.symbol}</span>
+                    {l.pasted && <span className="badge">pasted</span>}
+                    <span className={`badge ${l.statusCode === 1 ? 'good' : l.statusCode === 2 ? 'warn' : ''}`}>
+                      {statusLabel(l.statusCode)}
+                    </span>
+                    {flags.some((f) => f.level === 'bad') && <span className="badge bad">⚠ Config #6</span>}
+                  </span>
+                  <span className="token-meta small">
+                    Config #{l.configId.toString()} · fee {(l.feeBps / 100).toFixed(2)}% · {fmt(l.quoteReserve, 18)} WETH reserve
+                  </span>
+                  <span className="grad-line">
+                    <span className="bar"><i style={{ width: `${pct}%` }} /></span>
+                    <b>{pct.toFixed(1)}%</b>
+                  </span>
+                  {near && <span className="small near-note">Near the graduation boundary — a large buy may fill partially and refund the rest.</span>}
+                  {l.statusCode === 2 && <span className="small near-note">Ready to migrate — open it to send the permissionless migrate().</span>}
+                </button>
+              )
+            })}
+            {loadState === 'live' && sortedLaunches.length === 0 && <p className="small">No launches match your search.</p>}
+          </div>
+          <div className="paste-box">
+            <label>Trade a curve by address</label>
+            <div className="paste-row">
+              <input placeholder="0x… curve address" value={paste} onChange={(e) => setPaste(e.target.value)} />
+              <button className="btn secondary" onClick={() => void onPasteCurve()}>Load</button>
+            </div>
+            {pasteErr && <div className="alert bad">{pasteErr}</div>}
+            <p className="small">Loaded curves are authenticated by the SDK curve client (provenance + fee-policy binding) before they can trade here.</p>
+          </div>
+        </aside>
+
+        <section className="trade-col">
+          {!selected && (
+            <div className="card swap-card"><h2>Swap</h2><p>Waiting for live launches…</p></div>
+          )}
+          {selected && (
+            <>
+              <div className="card swap-card">
+                <div className="swap-head">
+                  <h2>{selected.name} <span className="badge">{selected.symbol}</span></h2>
+                  <span className={`badge ${selected.statusCode === 1 ? 'good' : 'warn'}`}>{statusLabel(selected.statusCode)}</span>
+                </div>
+                {safetyFlags(selected).map((f) => (
+                  <div key={f.text} className={`alert ${f.level === 'bad' ? 'bad' : ''}`} style={{ marginBottom: 10 }}>{f.text}</div>
+                ))}
+                {!trading && <div className="alert" style={{ marginBottom: 10 }}>{statusExplanation(selected.statusCode)}</div>}
+
+                <div className="tabs">
+                  <button className={`tab ${side === 'buy' ? 'on' : ''}`} onClick={() => setSide('buy')}>Buy</button>
+                  <button className={`tab ${side === 'sell' ? 'on' : ''}`} onClick={() => setSide('sell')}>Sell</button>
+                  <span className="tab-spacer" />
+                  <button
+                    className={`tab ${effectivePayAsset === 'ETH' ? 'on' : ''}`}
+                    disabled={!nativeAvailable}
+                    title={nativeAvailable ? 'Trade native ETH through the Ammora native router' : 'No native route for this curve'}
+                    onClick={() => setPayAsset('ETH')}
+                  >
+                    {side === 'buy' ? 'Pay ETH' : 'Receive ETH'}
+                  </button>
+                  <button className={`tab ${effectivePayAsset === 'WETH' ? 'on' : ''}`} onClick={() => setPayAsset('WETH')}>
+                    {side === 'buy' ? 'Pay WETH' : 'Receive WETH'}
+                  </button>
+                </div>
+                <p className="small route-note">
+                  {route === 'loading' && 'Checking native ETH route on-chain…'}
+                  {nativeAvailable && effectivePayAsset === 'ETH' &&
+                    `Native route live: router ${shortAddr((route as { route: { router: { address: string } } }).route.router.address)} takes this curve — one transaction, no wrap${side === 'buy' ? ', no approval' : ', one exact token approval'}.`}
+                  {nativeAvailable && effectivePayAsset === 'WETH' &&
+                    'Trading WETH directly on the curve (exact-amount approval if allowance is short).'}
+                  {route && route !== 'loading' && !route.route &&
+                    `No native ETH route for this curve (${route.reason}) — trading WETH directly on the curve.`}
+                </p>
+
+                <label>
+                  You {side === 'buy' ? 'pay' : 'sell'} ({inSymbol})
+                  {wallet && balances && (
+                    <span className="balance-note">
+                      {' '}· balance {fmt(side === 'sell' ? balances.token : effectivePayAsset === 'ETH' ? balances.eth : balances.weth, inDecimals)} {inSymbol}
+                    </span>
+                  )}
+                </label>
+                <div className="amount-row">
+                  <input value={amount} onChange={(e) => setAmount(e.target.value)} inputMode="decimal" disabled={!trading} />
+                  <button className="btn secondary" onClick={onMax} disabled={!wallet || !balances || !trading}>MAX</button>
+                </div>
+                {side === 'buy' && effectivePayAsset === 'ETH' && (
+                  <p className="small">MAX keeps 0.001 ETH back for gas. Native buys also reserve 0.0002 ETH for gas in the SDK plan check.</p>
+                )}
+                <label>Slippage tolerance (%)</label>
+                <input type="number" min={0} max={20} step={0.1} value={slippage} onChange={(e) => setSlippage(e.target.value)} disabled={!trading} />
+
+                <div className="quote-box">
+                  {quoting && <p className="small">Quoting live via SDK curve client…</p>}
+                  {quoteErr && <div className="alert bad">{quoteErr}</div>}
+                  {quoteState && trading && (
+                    <>
+                      <div className="kv"><span>You receive (est.)</span><b>{fmt(quoteState.quote.amountOut, outDecimals)} {outSymbol}</b></div>
+                      <div className="kv"><span>Min. received after {slippage}% slippage</span><b>{fmt(minOut, outDecimals)} {outSymbol}</b></div>
+                      <div className="kv"><span>Curve fee</span><b>{fmt(quoteState.quote.fee, inDecimals)} {inSymbol} ({(selected.feeBps / 100).toFixed(2)}%)</b></div>
+                      <div className="kv"><span>Quote block</span><b>{quoteState.quote.asOfBlock.toString()}</b></div>
+                      {quoteState.fill.kind === 'graduation-boundary' && (
+                        <div className="alert good" style={{ marginTop: 10 }}>
+                          <b>Graduation boundary.</b> This buy is larger than the curve can fill: it will consume{' '}
+                          <b>{fmt(quoteState.fill.consumedAmountIn, inDecimals)} {inSymbol}</b> and refund{' '}
+                          <b>{fmt(quoteState.fill.refundableAmountIn, inDecimals)} {inSymbol}</b> in the same transaction,
+                          completing the terminal fill. Partial fill is enabled for this trade only, per the SDK fill
+                          classifier — never globally. After confirmation the curve becomes Ready to migrate.
+                        </div>
+                      )}
+                      {quoteState.fill.kind === 'partial' && (
+                        <div className="alert bad" style={{ marginTop: 10 }}>
+                          <b>Partial fill — not sent.</b> Only {fmt(quoteState.fill.consumedAmountIn, inDecimals)} of{' '}
+                          {fmt(quoteState.fill.requestedAmountIn, inDecimals)} {inSymbol} can fill, and this is not the
+                          graduation boundary, so Slipstream keeps the order strict. Try a smaller amount.
+                        </div>
+                      )}
+                      {quoteState.fill.kind === 'terminal-dust' && (
+                        <div className="alert bad" style={{ marginTop: 10 }}>
+                          <b>Terminal dust — not sent.</b> The remaining curve output rounds below one raw token unit,
+                          so this buy would receive zero. Wait for migration to the graduated pool.
+                        </div>
+                      )}
+                    </>
+                  )}
+                  {trading && !quoteState && !quoting && !quoteErr && <p className="small">Enter an amount for a live quote.</p>}
+                </div>
+
+                <div className="exec-actions">
+                  {!wallet ? (
+                    <button className="btn big" onClick={() => void onConnect()}>Connect wallet to trade</button>
+                  ) : (
+                    <button
+                      className="btn big"
+                      disabled={!trading || !quoteState || !!fillBlocked || busy}
+                      onClick={() => void executeSwap()}
+                    >
+                      {busy ? `Working… (${execStep})` : `${side === 'buy' ? 'Buy' : 'Sell'} ${selected.symbol} with ${effectivePayAsset}`}
+                    </button>
+                  )}
+                  <button className="btn secondary" disabled={!trading || quoting} onClick={() => void fetchQuote()}>↻ Re-quote</button>
+                </div>
+                <p className="small">
+                  Flow: exact-amount approval only if allowance is short → fresh re-plan + re-classify → eth_call
+                  simulation → your wallet signature → receipt reconciliation. Nothing auto-sends.
+                </p>
+
+                {selected.statusCode === 2 && (
+                  <div className="migrate-box">
+                    <h3>Trade the boundary: migrate this curve</h3>
+                    <p className="small">
+                      The terminal fill is done. migrate() is permissionless — anyone can send it, and it creates the
+                      canonical ARL pool. Slipstream plans it with the SDK, simulates first, and you sign.
+                    </p>
+                    {!wallet ? (
+                      <button className="btn" onClick={() => void onConnect()}>Connect wallet to migrate</button>
+                    ) : (
+                      <button className="btn" disabled={busy} onClick={() => void executeMigrate()}>
+                        {busy ? `Working… (${execStep})` : 'Send migrate()'}
+                      </button>
+                    )}
+                  </div>
+                )}
+                {canonicalPool && (
+                  <p className="small">
+                    Canonical ARL pool: <a href={explorerAddress(canonicalPool)} target="_blank" rel="noreferrer" className="mono">{canonicalPool}</a>
+                  </p>
+                )}
+
+                {execLog.length > 0 && (
+                  <div className="exec-log">
+                    {execLog.map((line, i) => <div key={i}>{line}</div>)}
+                  </div>
+                )}
+                {execResult && (
+                  <div className="alert good" style={{ marginTop: 12 }}>
+                    <b>{execResult.summary}</b>
+                    {execResult.detail && <div>{execResult.detail}</div>}
+                    <div>
+                      <a href={explorerTx(execResult.hash)} target="_blank" rel="noreferrer">View transaction on GIWA explorer ↗</a>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <div className="card slip-card">
+                <h2>See your slip</h2>
+                {slip && quoteState ? (
+                  <>
+                    <div className="kv"><span>Spot price (small-trade estimate)</span><b>{slip.spot ? `${fmtPrice(slip.spot)} ETH / ${selected.symbol}` : '—'}</b></div>
+                    <div className="kv"><span>Your effective price</span><b>{fmtPrice(slip.effective)} ETH / {selected.symbol}</b></div>
+                    <div className="kv">
+                      <span>Price impact</span>
+                      <b className={slip.impactPct !== null && slip.impactPct > 5 ? 'impact-high' : ''}>
+                        {slip.impactPct !== null ? `${slip.impactPct.toFixed(2)}%` : '—'}
+                      </b>
+                    </div>
+                    <div className="kv"><span>Fee</span><b>{fmt(quoteState.quote.fee, inDecimals)} {inSymbol}</b></div>
+                    <div className="kv"><span>Min. out ({slippage}% slippage)</span><b>{fmt(minOut, outDecimals)} {outSymbol}</b></div>
+                    {slip.spot && (
+                      <svg className="slip-chart" viewBox="0 0 320 64" role="img" aria-label="Spot versus effective price">
+                        {(() => {
+                          const max = Math.max(slip.spot, slip.effective) * 1.1
+                          const spotW = (slip.spot / max) * 200
+                          const effW = (slip.effective / max) * 200
+                          return (
+                            <>
+                              <text x="0" y="14" className="chart-label">Spot est.</text>
+                              <rect x="80" y="4" width={spotW} height="12" rx="3" className="chart-spot" />
+                              <text x="0" y="42" className="chart-label">Your price</text>
+                              <rect x="80" y="32" width={effW} height="12" rx="3" className="chart-eff" />
+                              <text x="80" y="60" className="chart-label">
+                                {slip.impactPct !== null ? `impact ${slip.impactPct.toFixed(2)}% vs spot estimate` : ''}
+                              </text>
+                            </>
+                          )
+                        })()}
+                      </svg>
+                    )}
+                    <p className="small">
+                      Spot is estimated from a 1/1000-size SDK quote on the same curve; your effective price and all
+                      amounts come from the authoritative SDK quote above. Estimates are labelled estimates.
+                    </p>
+                  </>
+                ) : (
+                  <p className="small">Enter an amount on a trading curve to see spot vs effective price and price impact.</p>
+                )}
+                {gradAfter && (
+                  <div className="grad-path">
+                    <div className="kv"><span>Graduation before → after this trade (est.)</span><b>{gradAfter.before.toFixed(2)}% → {gradAfter.after.toFixed(2)}%</b></div>
+                    <div className="bar big-bar">
+                      <i style={{ width: `${gradAfter.before}%` }} />
+                      <em style={{ left: `${Math.min(100, gradAfter.after)}%` }} />
+                    </div>
+                    <p className="small">Bar: current quote reserve vs migration threshold. Marker: estimated reserve after this trade (fees excluded from the curve reserve).</p>
+                  </div>
+                )}
+              </div>
+
+              <div className="card details-card">
+                <h2>Curve details</h2>
+                <div className="kv"><span>Status</span><b>{statusLabel(selected.statusCode)} ({selected.statusCode})</b></div>
+                <div className="kv"><span>Config</span><b>#{selected.configId.toString()}{selected.configId === 6n ? ' — BLOCKED' : ''}</b></div>
+                <div className="kv"><span>Quote reserve</span><b>{fmt(selected.quoteReserve, 18)} WETH</b></div>
+                <div className="kv"><span>Base reserve</span><b>{fmt(selected.baseReserve, selected.decimals)} {selected.symbol}</b></div>
+                <div className="kv"><span>Curve fee</span><b>{(selected.feeBps / 100).toFixed(2)}% ({selected.feeBps} bps, live)</b></div>
+                <div className="kv"><span>Migration quote threshold</span><b>{fmt(selected.migrationQuoteThreshold, 18)} WETH</b></div>
+                <div className="kv"><span>Graduation progress</span><b>{graduationPct(selected).toFixed(2)}%</b></div>
+                <div className="bar" style={{ margin: '10px 0' }}><i style={{ width: `${graduationPct(selected)}%` }} /></div>
+                <div className="kv"><span>Curve</span><b className="mono"><a href={explorerAddress(selected.curve)} target="_blank" rel="noreferrer">{shortAddr(selected.curve)} ↗</a></b></div>
+                <div className="kv"><span>Token</span><b className="mono"><a href={explorerAddress(selected.token)} target="_blank" rel="noreferrer">{shortAddr(selected.token)} ↗</a></b></div>
+                <div className="kv"><span>Creator</span><b className="mono"><a href={explorerAddress(selected.creator)} target="_blank" rel="noreferrer">{shortAddr(selected.creator)} ↗</a></b></div>
+                <div className="kv"><span>WETH (from SDK deployment)</span><b className="mono"><a href={explorerAddress(WETH)} target="_blank" rel="noreferrer">{shortAddr(WETH)} ↗</a></b></div>
+                {wallet && balances && (
+                  <>
+                    <div className="kv"><span>Your ETH</span><b>{fmt(balances.eth, 18)}</b></div>
+                    <div className="kv"><span>Your WETH</span><b>{fmt(balances.weth, 18)}</b></div>
+                    <div className="kv"><span>Your {selected.symbol}</span><b>{fmt(balances.token, selected.decimals)}</b></div>
+                  </>
+                )}
+              </div>
+            </>
+          )}
+        </section>
+      </main>
+
+      {view === 'learn' && (
+        <section className="learn">
+          <div className="card">
+            <h2>How graduation works</h2>
+            <div className="steps">
+              <div><b>1 · Trade the curve</b><p>Every launch trades against its own bonding curve. Buys add WETH to the quote reserve and push the price up the curve; sells do the reverse.</p></div>
+              <div><b>2 · Watch the boundary</b><p>Each curve has a migration quote threshold. The Graduation Radar ranks every launch by how close its reserve is to that line.</p></div>
+              <div><b>3 · Graduate to a pool</b><p>At the threshold the curve becomes ReadyToMigrate. Anyone can call the permissionless migrate() — Slipstream prepares it, simulates it, and your wallet signs it. Liquidity then lives in the canonical pool.</p></div>
+            </div>
+          </div>
+          <div className="card">
+            <h2>Trade the boundary, honestly</h2>
+            <p>A buy that crosses the threshold cannot fill past it. Slipstream classifies every quote with the SDK fill classifier before you sign: a graduation-boundary buy previews exactly how much is consumed and how much is refunded, and partial fill is enabled for that trade only. Partial and terminal-dust fills are blocked with a plain explanation — never sent silently.</p>
+            <p>“See your slip” compares a small-trade spot estimate against your effective price, so price impact is visible before the trade, not after.</p>
+          </div>
+          <div className="card">
+            <h2>Built on the Ammora SDK</h2>
+            <div className="kv"><span>Discovery</span><b>Data API getLaunches, LaunchCreated log-scan fallback</b></div>
+            <div className="kv"><span>Curve state + quotes</span><b>AmmoraV4LaunchCurveClient</b></div>
+            <div className="kv"><span>Fill classification</span><b>classifyAmmoraV4ExactInputFill</b></div>
+            <div className="kv"><span>Native ETH route</span><b>resolveNativeSourceRoute + planNativeCurveSwap</b></div>
+            <div className="kv"><span>Migration</span><b>planMigrate, simulated before signing</b></div>
+            <div className="kv"><span>Receipts</span><b>parseAmmoraV4SwapReceipt / decodeNativeSourceSwapReceipt</b></div>
+            <p className="small">SDK {SDK_VERSION} · GIWA Sepolia chain {CHAIN_ID} · contract addresses come from the SDK deployment object, never hardcoded.</p>
+          </div>
+          <div className="card">
+            <h2>Safety rules</h2>
+            <p>Exact-amount approvals only, never unlimited. Every trade is re-planned and re-classified immediately before signing, simulated with eth_call from your account, and reconciled against its receipt. Config #6 launches and unusually high fees are flagged on the radar. Nothing auto-sends; your wallet confirms every transaction.</p>
+          </div>
+        </section>
+      )}
+
+      <nav className="mobile-nav" aria-label="Slipstream sections">
+        {(
+          [
+            ['trade', 'Trade'],
+            ['radar', 'Radar'],
+            ['details', 'Details'],
+            ['learn', 'How it works'],
+          ] as [View, string][]
+        ).map(([k, label]) => (
+          <button key={k} className={view === k ? 'on' : ''} onClick={() => setView(k)}>
+            {label}
+            {k === 'radar' && launches.length > 0 ? <span>{launches.length}</span> : null}
+          </button>
+        ))}
+      </nav>
+
+      <footer className="small" style={{ marginTop: 24 }}>
+        Slipstream · An exchange on GIWA Sepolia, built with the Ammora SDK (@ammora-protocol/sdk@{SDK_VERSION}) ·
+        Chain {CHAIN_ID} · Testnet only, no real value. Deep-link any curve with <span className="mono">?curve=0x…</span>
+      </footer>
+      {toast && <div className="toast">{toast}</div>}
+    </div>
+  )
+}

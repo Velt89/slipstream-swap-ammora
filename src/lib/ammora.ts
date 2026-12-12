@@ -1,0 +1,394 @@
+import {
+  createPublicClient,
+  defineChain,
+  http,
+  erc20Abi,
+  formatUnits,
+  isAddress,
+  type Address,
+} from 'viem'
+import {
+  giwaSepoliaAutoRouteDeployment,
+  ammoraLaunchFactoryV4Abi,
+  ammoraLaunchPoolV4Abi,
+  AmmoraDataApiClient,
+  AmmoraV4LaunchCurveClient,
+} from '@ammora-protocol/sdk'
+
+/** Ammora Data API (SDK README "Launchpad discovery" surface). */
+export const DATA_API_URL = 'https://ammora-giwa-sepolia-data.fly.dev'
+
+/**
+ * Slipstream — standalone Ammora exchange.
+ *
+ * Every contract address below comes from the SDK deployment object
+ * (`giwaSepoliaAutoRouteDeployment`), never from a hardcoded literal.
+ * The single labelled exception is BUILDER_WALLET: a public address used
+ * only to flag "builder wallet connected" in the UI. It is never a
+ * recipient, spender, or signer by default.
+ */
+export const SDK_VERSION = '0.4.2' // pinned exact in package.json
+export const BUILDER_WALLET: Address = '0xe1fdf2daebbdb262c8269de28f8e55d20077e466'
+
+export const deployment = giwaSepoliaAutoRouteDeployment
+export const CHAIN_ID = deployment.chain.id
+export const CHAIN_NAME = deployment.chain.name
+export const RPC_URL = deployment.chain.rpcUrls[0]
+export const EXPLORER = deployment.chain.blockExplorerUrl ?? ''
+export const FACTORY = deployment.contracts.launch.factory as Address
+export const FEE_POLICY = deployment.contracts.launch.feePolicy as Address
+export const CONFIG_REGISTRY = deployment.contracts.launch.configRegistry as Address
+export const WETH = deployment.contracts.tokens.wrappedNative as Address
+
+export const giwaSepolia = defineChain({
+  id: CHAIN_ID,
+  name: CHAIN_NAME,
+  nativeCurrency: deployment.chain.nativeCurrency,
+  rpcUrls: { default: { http: [RPC_URL] } },
+  blockExplorers: { default: { name: 'GIWA Explorer', url: EXPLORER } },
+})
+
+export const publicClient = createPublicClient({
+  chain: giwaSepolia,
+  // JSON-RPC batching collapses parallel enrichment/quote reads into one
+  // HTTP round trip; generous timeout for slow networks.
+  transport: http(RPC_URL, { batch: true, timeout: 60_000, retryCount: 2 }),
+})
+
+/** SDK curve client for one launch curve (state / quote / plan / migrate). */
+export function curveClient(curve: Address): AmmoraV4LaunchCurveClient {
+  return new AmmoraV4LaunchCurveClient(publicClient, curve, {
+    launchFactory: FACTORY,
+    feePolicy: FEE_POLICY,
+  })
+}
+
+export interface Launch {
+  token: Address
+  curve: Address
+  creator: Address
+  configId: bigint
+  name: string
+  symbol: string
+  decimals: number
+  quoteReserve: bigint
+  baseReserve: bigint
+  migrationQuoteThreshold: bigint
+  migrationBaseThreshold: bigint
+  feeBps: number
+  statusCode: number
+  blockNumber: bigint
+  /** True when loaded via paste-a-curve rather than factory discovery. */
+  pasted?: boolean
+}
+
+/**
+ * Curve status per the SDK graduation lifecycle guide:
+ * 1 Trading, 2 ReadyToMigrate, 3 Migrated. Anything else is shown raw.
+ */
+export function statusLabel(code: number): string {
+  switch (code) {
+    case 1:
+      return 'Trading'
+    case 2:
+      return 'Ready to migrate'
+    case 3:
+      return 'Migrated'
+    default:
+      return `Status ${code}`
+  }
+}
+
+export function statusExplanation(code: number): string {
+  switch (code) {
+    case 1:
+      return 'This curve is trading — quotes and swaps are live.'
+    case 2:
+      return 'The terminal fill completed and this curve is ready to migrate to its ARL pool. Curve swaps are closed; anyone can send the permissionless migrate() transaction below.'
+    case 3:
+      return 'This launch has graduated — its canonical ARL pool exists and curve swaps are closed. Trade the graduated pool instead.'
+    default:
+      return `This curve reports status ${code}, which is not a trading state Slipstream recognises. Swaps are disabled rather than guessed.`
+  }
+}
+
+/** Config #6 is blocked per Ammora graduation guidance (see README). */
+export const BLOCKED_CONFIG_ID = 6n
+/** Fee above this is flagged as unusually high in the UI. */
+export const HIGH_FEE_BPS = 500
+
+export interface SafetyFlag {
+  level: 'bad' | 'warn'
+  text: string
+}
+
+export function safetyFlags(l: Launch): SafetyFlag[] {
+  const flags: SafetyFlag[] = []
+  if (l.configId === BLOCKED_CONFIG_ID) {
+    flags.push({
+      level: 'bad',
+      text: 'Config #6 — blocked per Ammora guidance: this policy can sell all base inventory and fail migration. Do not trade this curve.',
+    })
+  }
+  if (l.feeBps > HIGH_FEE_BPS) {
+    flags.push({
+      level: 'warn',
+      text: `Curve fee is ${(l.feeBps / 100).toFixed(2)}% — unusually high. Check the quote carefully before signing.`,
+    })
+  }
+  if (l.statusCode === 2) {
+    flags.push({ level: 'warn', text: 'Ready to migrate — curve trading is closed until migration completes.' })
+  }
+  if (l.statusCode === 3) {
+    flags.push({ level: 'warn', text: 'Migrated — this token now trades on its graduated ARL pool, not this curve.' })
+  }
+  return flags
+}
+
+const launchCreatedEvent = ammoraLaunchFactoryV4Abi.find(
+  (x) => x.type === 'event' && x.name === 'LaunchCreated',
+) as never
+
+async function enrichLaunch(a: {
+  token: Address
+  curve: Address
+  creator: Address
+  configId: bigint
+  blockNumber: bigint
+  pasted?: boolean
+}): Promise<Launch> {
+  const [name, symbol, decimals, quoteReserve, baseReserve, migQ, migB, feeBps, statusCode] =
+    await Promise.all([
+      publicClient.readContract({ address: a.token, abi: erc20Abi, functionName: 'name' }).catch(() => 'Unknown'),
+      publicClient.readContract({ address: a.token, abi: erc20Abi, functionName: 'symbol' }).catch(() => '???'),
+      // Decimals/status/fee/reserves are required reads: if they fail the
+      // launch is dropped by the caller rather than shown with fake values.
+      publicClient.readContract({ address: a.token, abi: erc20Abi, functionName: 'decimals' }),
+      publicClient.readContract({ address: a.curve, abi: ammoraLaunchPoolV4Abi, functionName: 'quoteReserve' }),
+      publicClient.readContract({ address: a.curve, abi: ammoraLaunchPoolV4Abi, functionName: 'baseReserve' }),
+      publicClient.readContract({ address: a.curve, abi: ammoraLaunchPoolV4Abi, functionName: 'migrationQuoteThreshold' }),
+      publicClient.readContract({ address: a.curve, abi: ammoraLaunchPoolV4Abi, functionName: 'migrationBaseThreshold' }),
+      publicClient.readContract({ address: a.curve, abi: ammoraLaunchPoolV4Abi, functionName: 'currentFeeBps' }),
+      publicClient.readContract({ address: a.curve, abi: ammoraLaunchPoolV4Abi, functionName: 'status' }),
+    ])
+  return {
+    token: a.token,
+    curve: a.curve,
+    creator: a.creator,
+    configId: a.configId,
+    name: String(name),
+    symbol: String(symbol),
+    decimals: Number(decimals),
+    quoteReserve: quoteReserve as bigint,
+    baseReserve: baseReserve as bigint,
+    migrationQuoteThreshold: migQ as bigint,
+    migrationBaseThreshold: migB as bigint,
+    feeBps: Number(feeBps),
+    statusCode: Number(statusCode),
+    blockNumber: a.blockNumber,
+    pasted: a.pasted,
+  }
+}
+
+export interface DiscoveryResult {
+  launches: Launch[]
+  head: bigint
+  source: 'data-api' | 'log-scan'
+  /** Honest human-readable provenance for the UI. */
+  sourceNote: string
+}
+
+async function enrichAll(
+  items: { token: Address; curve: Address; creator: Address; configId: bigint; blockNumber: bigint }[],
+): Promise<Launch[]> {
+  const out: Launch[] = []
+  let pending = items
+  // Two passes: RPC rate limits drop reads transiently; retry failures once
+  // after a pause. Curves still unreadable are skipped, never invented.
+  for (let pass = 0; pass < 2 && pending.length > 0; pass++) {
+    if (pass > 0) await new Promise((r) => setTimeout(r, 4000))
+    const failed: typeof pending = []
+    for (let i = 0; i < pending.length; i += 6) {
+      const slice = pending.slice(i, i + 6)
+      const batch = await Promise.allSettled(slice.map((a) => enrichLaunch(a)))
+      batch.forEach((r, j) => {
+        if (r.status === 'fulfilled') out.push(r.value)
+        else failed.push(slice[j])
+      })
+    }
+    pending = failed
+  }
+  return out
+}
+
+/**
+ * Primary discovery: Ammora Data API via the SDK client (the README's
+ * intended surface), short abort timeout, paginated. The API only
+ * supplies candidate identities — every graduation/status/reserve value
+ * shown or traded on is re-read on-chain per curve in enrichLaunch.
+ */
+async function discoverViaDataApi(maxLaunches: number): Promise<Launch[]> {
+  const client = new AmmoraDataApiClient(DATA_API_URL)
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 7000)
+  try {
+    const items: Awaited<ReturnType<typeof client.getLaunches>>['items'] = []
+    let cursor: string | undefined
+    for (let page = 0; page < 4 && items.length < maxLaunches * 2; page++) {
+      const res = await client.getLaunches({
+        chainId: BigInt(CHAIN_ID),
+        cursor,
+        signal: controller.signal,
+      })
+      items.push(...res.items)
+      if (!res.nextCursor) break
+      cursor = res.nextCursor
+    }
+    const candidates = items
+      .filter((i) => i.protocolVersion === 4 && !i.blacklisted && isAddress(i.curveAddress))
+      .sort((a, b) => Number(BigInt(b.createdBlock) - BigInt(a.createdBlock)))
+      .slice(0, maxLaunches)
+      .map((i) => ({
+        token: i.address,
+        curve: i.curveAddress,
+        creator: i.creatorAddress,
+        configId: BigInt(i.configId),
+        blockNumber: BigInt(i.createdBlock),
+      }))
+    if (candidates.length === 0) throw new Error('Data API returned no V4 launches')
+    return enrichAll(candidates)
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/**
+ * Fallback discovery: scan LaunchCreated logs from the SDK V4 factory
+ * backwards in 10k-block chunks (the GIWA RPC getLogs limit).
+ */
+async function discoverViaLogScan(
+  maxLaunches: number,
+  maxChunks: number,
+  head: bigint,
+  onProgress?: (scanned: number, found: number) => void,
+): Promise<{ launches: Launch[]; scannedChunks: number; fromBlock: bigint }> {
+  const logs: { args: Record<string, unknown>; blockNumber: bigint | null }[] = []
+  let to = head
+  let chunks = 0
+  let fromBlock = head
+  const startBlock = BigInt(deployment.startBlock ?? 0n)
+  while (chunks < maxChunks && to > startBlock && logs.length < maxLaunches) {
+    const from = to - 9999n > startBlock ? to - 9999n : startBlock
+    fromBlock = from
+    const batch = await publicClient.getLogs({
+      address: FACTORY,
+      event: launchCreatedEvent,
+      fromBlock: from,
+      toBlock: to,
+    })
+    logs.unshift(...(batch as unknown as typeof logs))
+    chunks++
+    onProgress?.(chunks, logs.length)
+    if (from === startBlock) break
+    to = from - 1n
+  }
+  const recent = logs
+    .slice(-maxLaunches)
+    .reverse()
+    .map((log) => {
+      const a = log.args as { token: Address; curve: Address; creator: Address; configId: bigint }
+      return { ...a, blockNumber: log.blockNumber ?? 0n }
+    })
+  return { launches: await enrichAll(recent), scannedChunks: chunks, fromBlock }
+}
+
+/**
+ * Discover launches: Data API primary (7s abort), LaunchCreated log scan
+ * fallback. Either way, all displayed/traded values are on-chain reads.
+ */
+export async function discoverLaunches(
+  maxLaunches = 24,
+  maxChunks = 120,
+  onProgress?: (scanned: number, found: number) => void,
+): Promise<DiscoveryResult> {
+  const head = await publicClient.getBlockNumber()
+  try {
+    onProgress?.(0, 0)
+    const launches = await discoverViaDataApi(maxLaunches)
+    if (launches.length === 0) throw new Error('Data API candidates could not be read on-chain')
+    return {
+      launches,
+      head,
+      source: 'data-api',
+      sourceNote: `Discovery: Ammora Data API (SDK AmmoraDataApiClient), ${launches.length} V4 launches; graduation/status/reserves re-read on-chain at head block ${head.toString()}.`,
+    }
+  } catch (apiError) {
+    const { launches, scannedChunks, fromBlock } = await discoverViaLogScan(
+      maxLaunches,
+      maxChunks,
+      head,
+      onProgress,
+    )
+    return {
+      launches,
+      head,
+      source: 'log-scan',
+      sourceNote: `Discovery: Data API unavailable (${apiError instanceof Error ? apiError.message.slice(0, 80) : 'error'}), fell back to LaunchCreated log scan of factory ${shortAddr(FACTORY)} — blocks ${fromBlock.toString()}–${head.toString()} (${scannedChunks} × 10k chunks), ${launches.length} launches enriched with live on-chain reads.`,
+    }
+  }
+}
+
+/**
+ * Load one curve by address (paste-a-curve / deep link). Uses the SDK
+ * curve client, which authenticates provenance and fee-policy binding,
+ * so an arbitrary contract that merely mimics the pool ABI is rejected.
+ */
+export async function loadCurveByAddress(curve: string): Promise<Launch> {
+  if (!isAddress(curve)) throw new Error('That is not a valid EVM address.')
+  const state = await curveClient(curve).getState()
+  return enrichLaunch({
+    token: state.baseToken,
+    curve,
+    creator: state.creator,
+    configId: state.configId,
+    blockNumber: state.asOfBlock,
+    pasted: true,
+  })
+}
+
+export async function readBalances(
+  owner: Address,
+  token: Address,
+): Promise<{ eth: bigint; weth: bigint; token: bigint }> {
+  const [eth, weth, tok] = await Promise.all([
+    publicClient.getBalance({ address: owner }),
+    publicClient.readContract({ address: WETH, abi: erc20Abi, functionName: 'balanceOf', args: [owner] }),
+    publicClient.readContract({ address: token, abi: erc20Abi, functionName: 'balanceOf', args: [owner] }),
+  ])
+  return { eth, weth: weth as bigint, token: tok as bigint }
+}
+
+export function graduationPct(l: Pick<Launch, 'quoteReserve' | 'migrationQuoteThreshold'>): number {
+  if (l.migrationQuoteThreshold === 0n) return 0
+  const pct = Number((l.quoteReserve * 10000n) / l.migrationQuoteThreshold) / 100
+  return Math.min(100, pct)
+}
+
+export function fmt(amount: bigint, decimals: number, maxFrac = 6): string {
+  const s = formatUnits(amount, decimals)
+  const [i, f = ''] = s.split('.')
+  const intPart = i.replace(/\B(?=(\d{3})+(?!\d))/g, ',')
+  return f ? `${intPart}.${f.slice(0, maxFrac).replace(/0+$/, '') || '0'}` : intPart
+}
+
+export function shortAddr(a?: string | null): string {
+  if (!a) return '—'
+  return a.length > 12 ? `${a.slice(0, 6)}…${a.slice(-4)}` : a
+}
+
+export function explorerAddress(a: string): string {
+  return `${EXPLORER}/address/${a}`
+}
+export function explorerTx(hash: string): string {
+  return `${EXPLORER}/tx/${hash}`
+}
