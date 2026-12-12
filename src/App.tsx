@@ -174,15 +174,18 @@ export default function App() {
   const load = useCallback(async (attempt = 0) => {
     setLoadState('loading')
     try {
-      const { launches: found, sourceNote } = await discoverLaunches(36, 160, (c, f) =>
+      const { launches: found, sourceNote } = await discoverLaunches(24, 160, (c, f) =>
         setLoadNote(
           c === 0
-            ? 'Asking the Ammora Data API for launches (7s timeout, log-scan fallback)…'
+            ? 'Asking the Ammora Data API for launches (fast timeout, log-scan fallback)…'
             : `Log-scan fallback: ${c} chunks of 10k blocks, ${f} launches found…`,
         ),
       )
       if (found.length === 0) throw new Error('No launches found via Data API or log scan.')
       setLaunches(found)
+      try {
+        localStorage.setItem('slipstream-launches', JSON.stringify(found, (_k, v) => (typeof v === 'bigint' ? v.toString() : v)))
+      } catch { /* cache is display-only */ }
       setLoadState('live')
       setLoadNote(sourceNote)
       const deep = new URLSearchParams(window.location.search).get('curve')
@@ -220,6 +223,29 @@ export default function App() {
   }, [])
 
   useEffect(() => {
+    // Instant paint from the last successful discovery (labelled cached),
+    // then refresh live in the background. Quotes/trades always re-read.
+    try {
+      const raw = localStorage.getItem('slipstream-launches')
+      if (raw) {
+        const cached = (JSON.parse(raw) as Record<string, string>[]).map((l) => ({
+          ...l,
+          configId: BigInt(l.configId),
+          quoteReserve: BigInt(l.quoteReserve),
+          baseReserve: BigInt(l.baseReserve),
+          migrationQuoteThreshold: BigInt(l.migrationQuoteThreshold),
+          migrationBaseThreshold: BigInt(l.migrationBaseThreshold),
+          blockNumber: BigInt(l.blockNumber),
+        })) as unknown as Launch[]
+        if (cached.length > 0) {
+          setLaunches(cached)
+          const best = [...cached].filter((l) => l.statusCode === 1)
+            .sort((a, b) => graduationPct(b) - graduationPct(a))[0]
+          setSelectedCurve((best ?? cached[0]).curve)
+          setLoadNote('Showing cached launches — refreshing live…')
+        }
+      }
+    } catch { /* cache is display-only */ }
     void load()
   }, [load])
 
@@ -308,6 +334,8 @@ export default function App() {
 
   useEffect(() => {
     void refreshBalances()
+    const t = setInterval(() => void refreshBalances(), 15_000)
+    return () => clearInterval(t)
   }, [refreshBalances])
 
   // Debounced live quote via the SDK curve client.
@@ -548,9 +576,22 @@ export default function App() {
       const hash = await simulateAndSend(wallet, tx)
       showToast(`${kind === 'wrap' ? 'Wrapping' : 'Unwrapping'} ${fmt(amountWei, 18)} ${kind === 'wrap' ? 'ETH → WETH' : 'WETH → ETH'}…`)
       await waitForSuccess(hash)
-      showToast(`${kind === 'wrap' ? 'Wrapped' : 'Unwrapped'} ${fmt(amountWei, 18)} — balances refreshed.`)
-      await refreshBalances()
-      if (view === 'wallet') void loadPortfolio()
+      // RPC nodes can lag a block or two behind the receipt — poll until
+      // the WETH balance actually moves instead of showing stale 0.
+      const before = balances?.weth
+      for (let i = 0; i < 15; i++) {
+        await refreshBalances()
+        if (selected) {
+          const fresh = await readBalances(wallet, selected.token).catch(() => null)
+          if (fresh) {
+            setBalances(fresh)
+            if (before === undefined || fresh.weth !== before) break
+          }
+        }
+        await new Promise((r) => setTimeout(r, 2000))
+      }
+      showToast(`${kind === 'wrap' ? 'Wrapped' : 'Unwrapped'} ${fmt(amountWei, 18)} — balance synced.`)
+      void loadPortfolio()
     } catch (e) {
       showToast(friendlyError(e))
     } finally {
@@ -749,7 +790,7 @@ export default function App() {
 
         <section className="trade-col">
           {!selected && (
-            <div className="card swap-card"><h2>Swap</h2><p>Waiting for live launches…</p></div>
+            <div className="card swap-card"><h2>Swap</h2><p>Waiting for live launches…</p><p className="small">{loadNote}</p></div>
           )}
           {selected && (
             <>

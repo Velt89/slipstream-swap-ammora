@@ -52,10 +52,14 @@ export const giwaSepolia = defineChain({
   nativeCurrency: deployment.chain.nativeCurrency,
   rpcUrls: { default: { http: [RPC_URL] } },
   blockExplorers: { default: { name: 'GIWA Explorer', url: EXPLORER } },
+  contracts: {
+    multicall3: { address: '0xcA11bde05977b3631167028862bE2a173976CA11' },
+  },
 })
 
 export const publicClient = createPublicClient({
   chain: giwaSepolia,
+  batch: { multicall: true },
   // JSON-RPC batching collapses parallel enrichment/quote reads into one
   // HTTP round trip; generous timeout for slow networks.
   // Browser: same-origin /api/rpc proxy first (some mobile networks fail
@@ -218,19 +222,17 @@ async function enrichAll(
 ): Promise<Launch[]> {
   const out: Launch[] = []
   let pending = items
-  // Two passes: RPC rate limits drop reads transiently; retry failures once
-  // after a pause. Curves still unreadable are skipped, never invented.
+  // All reads in parallel — viem batch transport collapses them into a few
+  // HTTP round trips. One retry pass for transient RPC drops; curves still
+  // unreadable are skipped, never invented.
   for (let pass = 0; pass < 2 && pending.length > 0; pass++) {
-    if (pass > 0) await new Promise((r) => setTimeout(r, 4000))
+    if (pass > 0) await new Promise((r) => setTimeout(r, 1500))
+    const batch = await Promise.allSettled(pending.map((a) => enrichLaunch(a)))
     const failed: typeof pending = []
-    for (let i = 0; i < pending.length; i += 6) {
-      const slice = pending.slice(i, i + 6)
-      const batch = await Promise.allSettled(slice.map((a) => enrichLaunch(a)))
-      batch.forEach((r, j) => {
-        if (r.status === 'fulfilled') out.push(r.value)
-        else failed.push(slice[j])
-      })
-    }
+    batch.forEach((r, j) => {
+      if (r.status === 'fulfilled') out.push(r.value)
+      else failed.push(pending[j])
+    })
     pending = failed
   }
   return out
@@ -245,7 +247,7 @@ async function enrichAll(
 async function discoverViaDataApi(maxLaunches: number): Promise<Launch[]> {
   const client = new AmmoraDataApiClient(DATA_API_URL)
   const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), 7000)
+  const timer = setTimeout(() => controller.abort(), 2500)
   try {
     const items: Awaited<ReturnType<typeof client.getLaunches>>['items'] = []
     let cursor: string | undefined
@@ -288,24 +290,34 @@ async function discoverViaLogScan(
   onProgress?: (scanned: number, found: number) => void,
 ): Promise<{ launches: Launch[]; scannedChunks: number; fromBlock: bigint }> {
   const logs: { args: Record<string, unknown>; blockNumber: bigint | null }[] = []
-  let to = head
   let chunks = 0
   let fromBlock = head
   const startBlock = BigInt(deployment.startBlock ?? 0n)
-  while (chunks < maxChunks && to > startBlock && logs.length < maxLaunches) {
-    const from = to - 9999n > startBlock ? to - 9999n : startBlock
-    fromBlock = from
-    const batch = await publicClient.getLogs({
-      address: FACTORY,
-      event: launchCreatedEvent,
-      fromBlock: from,
-      toBlock: to,
-    })
-    logs.unshift(...(batch as unknown as typeof logs))
-    chunks++
+  // Parallel waves of 6 chunks (60k blocks) — sequential chunking was the
+  // main first-load delay on mobile.
+  let waveTop = head
+  while (chunks < maxChunks && waveTop > startBlock && logs.length < maxLaunches) {
+    const ranges: { from: bigint; to: bigint }[] = []
+    let to = waveTop
+    for (let i = 0; i < 6 && chunks + ranges.length < maxChunks && to > startBlock; i++) {
+      const from = to - 9999n > startBlock ? to - 9999n : startBlock
+      ranges.push({ from, to })
+      if (from === startBlock) break
+      to = from - 1n
+    }
+    const results = await Promise.all(
+      ranges.map((r) =>
+        publicClient.getLogs({ address: FACTORY, event: launchCreatedEvent, fromBlock: r.from, toBlock: r.to }),
+      ),
+    )
+    for (let i = results.length - 1; i >= 0; i--) {
+      logs.unshift(...(results[i] as unknown as typeof logs))
+    }
+    chunks += ranges.length
+    fromBlock = ranges[ranges.length - 1].from
     onProgress?.(chunks, logs.length)
-    if (from === startBlock) break
-    to = from - 1n
+    if (fromBlock === startBlock) break
+    waveTop = fromBlock - 1n
   }
   const recent = logs
     .slice(-maxLaunches)
