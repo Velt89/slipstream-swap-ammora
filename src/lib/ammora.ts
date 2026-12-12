@@ -2,6 +2,7 @@ import {
   createPublicClient,
   defineChain,
   http,
+  fallback,
   erc20Abi,
   formatUnits,
   isAddress,
@@ -16,7 +17,10 @@ import {
 } from '@ammora-protocol/sdk'
 
 /** Ammora Data API (SDK README "Launchpad discovery" surface). */
-export const DATA_API_URL = 'https://ammora-giwa-sepolia-data.fly.dev'
+export const DATA_API_URL =
+  typeof window !== 'undefined'
+    ? `${window.location.origin}/api/data`
+    : 'https://ammora-giwa-sepolia-data.fly.dev'
 
 /**
  * Slipstream — standalone Ammora exchange.
@@ -52,7 +56,16 @@ export const publicClient = createPublicClient({
   chain: giwaSepolia,
   // JSON-RPC batching collapses parallel enrichment/quote reads into one
   // HTTP round trip; generous timeout for slow networks.
-  transport: http(RPC_URL, { batch: true, timeout: 60_000, retryCount: 2 }),
+  // Browser: same-origin /api/rpc proxy first (some mobile networks fail
+  // direct cross-origin RPC calls), direct RPC as fallback. Node
+  // (live-check script): direct RPC only.
+  transport:
+    typeof window !== 'undefined'
+      ? fallback([
+          http(`${window.location.origin}/api/rpc`, { batch: true, timeout: 60_000, retryCount: 1 }),
+          http(RPC_URL, { batch: true, timeout: 60_000, retryCount: 2 }),
+        ])
+      : http(RPC_URL, { batch: true, timeout: 60_000, retryCount: 2 }),
 })
 
 /** SDK curve client for one launch curve (state / quote / plan / migrate). */

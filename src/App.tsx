@@ -154,7 +154,7 @@ export default function App() {
     window.history.replaceState(null, '', url.toString())
   }, [])
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (attempt = 0) => {
     setLoadState('loading')
     try {
       const { launches: found, sourceNote } = await discoverLaunches(36, 160, (c, f) =>
@@ -190,6 +190,13 @@ export default function App() {
         .sort((a, b) => graduationPct(b) - graduationPct(a))[0]
       setSelectedCurve((best ?? found[0]).curve)
     } catch (e) {
+      // One automatic retry: mobile networks drop the first RPC call often
+      // enough that a silent retry beats an error screen.
+      if (attempt === 0) {
+        setLoadNote('Network hiccup — retrying discovery…')
+        await new Promise((r) => setTimeout(r, 3000))
+        return load(1)
+      }
       setLoadState('error')
       setLoadNote(`Live discovery failed: ${friendlyError(e)}`)
     }
