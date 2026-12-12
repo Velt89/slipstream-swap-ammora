@@ -27,6 +27,10 @@ import {
   loadCurveByAddress,
   publicClient,
   readBalances,
+  readPortfolio,
+  readSwapHistory,
+  type Portfolio,
+  type SwapHistoryItem,
   safetyFlags,
   shortAddr,
   statusExplanation,
@@ -38,7 +42,7 @@ import { connectWallet, friendlyError, simulateAndSend, waitForSuccess, type Pre
 type Side = 'buy' | 'sell'
 type PayAsset = 'ETH' | 'WETH'
 type SortMode = 'graduation' | 'newest' | 'reserve'
-type View = 'trade' | 'radar' | 'details' | 'learn'
+type View = 'trade' | 'radar' | 'wallet' | 'details' | 'learn'
 type ExecStep =
   | 'idle' | 'planning' | 'approving' | 'waiting-approval' | 'replanning'
   | 'simulating' | 'awaiting-signature' | 'confirming' | 'done' | 'error'
@@ -78,6 +82,15 @@ export default function App() {
   const [paste, setPaste] = useState('')
   const [pasteErr, setPasteErr] = useState('')
   const [view, setView] = useState<View>('trade')
+  const [portfolio, setPortfolio] = useState<Portfolio | null>(null)
+  const [history, setHistory] = useState<SwapHistoryItem[]>([])
+  const [historyFloor, setHistoryFloor] = useState<bigint>(0n)
+  const [pfState, setPfState] = useState<'idle' | 'loading' | 'live' | 'error'>('idle')
+  const [pfNote, setPfNote] = useState('')
+  const [previewBuilder, setPreviewBuilder] = useState(false)
+  const [localSwaps, setLocalSwaps] = useState<{ hash: string; summary: string; at: number }[]>(() => {
+    try { return JSON.parse(localStorage.getItem('slipstream-swaps') ?? '[]') } catch { return [] }
+  })
 
   const [wallet, setWallet] = useState<Address | ''>('')
   const [balances, setBalances] = useState<{ eth: bigint; weth: bigint; token: bigint } | null>(null)
@@ -205,6 +218,30 @@ export default function App() {
   useEffect(() => {
     void load()
   }, [load])
+
+  const portfolioAddress = wallet || (previewBuilder ? BUILDER_WALLET : '')
+  const loadPortfolio = useCallback(async () => {
+    if (!portfolioAddress || launches.length === 0) return
+    setPfState('loading')
+    try {
+      const [pf, hist] = await Promise.all([
+        readPortfolio(portfolioAddress as Address, launches),
+        readSwapHistory(portfolioAddress as Address, launches),
+      ])
+      setPortfolio(pf)
+      setHistory(hist.items)
+      setHistoryFloor(hist.scannedToBlock)
+      setPfState('live')
+      setPfNote('')
+    } catch (e) {
+      setPfState('error')
+      setPfNote(friendlyError(e))
+    }
+  }, [portfolioAddress, launches])
+
+  useEffect(() => {
+    if (view === 'wallet') void loadPortfolio()
+  }, [view, loadPortfolio])
 
   // Native route resolution per selected curve (read on-chain, never assumed).
   useEffect(() => {
@@ -483,6 +520,11 @@ export default function App() {
         }
       }
       setExecResult({ hash, summary, detail })
+      setLocalSwaps((prev) => {
+        const next = [{ hash, summary, at: Date.now() }, ...prev].slice(0, 20)
+        try { localStorage.setItem('slipstream-swaps', JSON.stringify(next)) } catch { /* display only */ }
+        return next
+      })
       setExecStep('done')
       log(summary)
       await refreshBalances()
@@ -593,6 +635,7 @@ export default function App() {
           [
             ['trade', 'Trade'],
             ['radar', 'Graduation Radar'],
+            ['wallet', 'Wallet'],
             ['details', 'Curve details'],
             ['learn', 'How it works'],
           ] as [View, string][]
@@ -825,11 +868,17 @@ export default function App() {
                   </div>
                 )}
                 {execResult && (
-                  <div className="alert good" style={{ marginTop: 12 }}>
+                  <div className="result-card">
+                    <div className="result-head">✓ Swap result</div>
                     <b>{execResult.summary}</b>
-                    {execResult.detail && <div>{execResult.detail}</div>}
-                    <div>
-                      <a href={explorerTx(execResult.hash)} target="_blank" rel="noreferrer">View transaction on GIWA explorer ↗</a>
+                    {execResult.detail && <div className="small">{execResult.detail}</div>}
+                    {balances && (
+                      <div className="kv"><span>Your {selected.symbol} now</span><b>{fmt(balances.token, selected.decimals)}</b></div>
+                    )}
+                    <div className="exec-actions">
+                      <button className="btn" onClick={() => setView('wallet')}>View wallet portfolio</button>
+                      <a className="btn secondary" href={explorerTx(execResult.hash)} target="_blank" rel="noreferrer">View transaction ↗</a>
+                      <button className="btn secondary" onClick={() => setExecResult(null)}>Dismiss</button>
                     </div>
                   </div>
                 )}
@@ -916,6 +965,100 @@ export default function App() {
         </section>
       </main>
 
+      {view === 'wallet' && (
+        <section className="wallet-view">
+          <div className="card">
+            <div className="radar-head">
+              <h2>Wallet portfolio</h2>
+              <button className="btn secondary small-btn" disabled={pfState === 'loading'} onClick={() => void loadPortfolio()}>
+                {pfState === 'loading' ? 'Loading…' : '↻ Refresh'}
+              </button>
+            </div>
+            {!portfolioAddress && (
+              <>
+                <p className="small">Connect your wallet to see ETH, WETH, token holdings with live sell values, and your swap history.</p>
+                <div className="exec-actions">
+                  <button className="btn" onClick={() => void onConnect()}>Connect wallet</button>
+                  <button className="btn secondary" onClick={() => setPreviewBuilder(true)}>Preview builder wallet (read-only)</button>
+                </div>
+              </>
+            )}
+            {portfolioAddress && (
+              <p className="small">
+                {wallet ? 'Connected' : 'Previewing (read-only)'}: <span className="mono">{portfolioAddress}</span>
+                {portfolioAddress.toLowerCase() === BUILDER_WALLET.toLowerCase() ? ' · builder wallet' : ''}
+              </p>
+            )}
+            {pfState === 'loading' && <p>Reading balances, holdings and swap history on-chain…</p>}
+            {pfState === 'error' && <div className="alert bad">Portfolio read failed: {pfNote}</div>}
+            {portfolio && pfState !== 'loading' && (
+              <>
+                <div className="kv"><span>ETH</span><b>{fmt(portfolio.eth, 18)}</b></div>
+                <div className="kv"><span>WETH</span><b>{fmt(portfolio.weth, 18)}</b></div>
+                <div className="kv"><span>Holdings value (sell-quote est.)</span><b>{fmt(portfolio.holdingsValueWeth, 18)} WETH</b></div>
+                <div className="kv"><span>Total (ETH + WETH + holdings)</span><b>{fmt(portfolio.eth + portfolio.weth + portfolio.holdingsValueWeth, 18)} ETH-equiv.</b></div>
+                <h3 style={{ marginTop: 16 }}>Token holdings</h3>
+                {portfolio.holdings.length === 0 && (
+                  <p className="small">No holdings among the {launches.length} discovered launches yet. Buy from the Trade tab and it appears here.</p>
+                )}
+                <div className="token-list" style={{ maxHeight: 'none' }}>
+                  {portfolio.holdings.map((h) => (
+                    <button key={h.launch.curve} className="token-row" onClick={() => selectCurve(h.launch.curve)}>
+                      <span className="token-main">
+                        <b>{h.launch.name}</b> <span className="badge">{h.launch.symbol}</span>
+                        <span className={`badge ${h.launch.statusCode === 1 ? 'good' : 'warn'}`}>{statusLabel(h.launch.statusCode)}</span>
+                      </span>
+                      <span className="token-meta small">
+                        {fmt(h.balance, h.launch.decimals)} {h.launch.symbol}
+                        {h.sellValueWeth !== null ? ` · sell value ≈ ${fmt(h.sellValueWeth, 18)} WETH` : ' · sell value unreadable'}
+                        {` · ${graduationPct(h.launch).toFixed(1)}% graduated`}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              </>
+            )}
+          </div>
+
+          <div className="card">
+            <h2>Your swaps</h2>
+            {localSwaps.length > 0 && (
+              <>
+                <h3>Recent results (this device)</h3>
+                {localSwaps.map((r) => (
+                  <div key={r.hash} className="kv">
+                    <span>{new Date(r.at).toLocaleString()}</span>
+                    <b>{r.summary} <a href={explorerTx(r.hash)} target="_blank" rel="noreferrer">↗</a></b>
+                  </div>
+                ))}
+              </>
+            )}
+            <h3 style={{ marginTop: 14 }}>On-chain curve swaps</h3>
+            {pfState === 'live' && history.length === 0 && (
+              <p className="small">
+                No curve swaps found for this wallet in the last ~200k blocks
+                {historyFloor > 0n ? ` (scanned back to block ${historyFloor.toString()})` : ''} across the discovered
+                curves. Native-router swaps are not in this list.
+              </p>
+            )}
+            {history.map((h) => (
+              <div key={h.hash} className="kv">
+                <span>
+                  <span className={`badge ${h.side === 'buy' ? 'good' : 'warn'}`}>{h.side === 'buy' ? 'Bought' : 'Sold'}</span>{' '}
+                  {h.launch.symbol} · block {h.blockNumber.toString()}
+                </span>
+                <b>
+                  {h.side === 'buy'
+                    ? `${fmt(h.amountIn, 18)} WETH → ${fmt(h.amountOut, h.launch.decimals)} ${h.launch.symbol}`
+                    : `${fmt(h.amountIn, h.launch.decimals)} ${h.launch.symbol} → ${fmt(h.amountOut, 18)} WETH`}
+                  {' '}<a href={explorerTx(h.hash)} target="_blank" rel="noreferrer">↗</a>
+                </b>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
       {view === 'learn' && (
         <section className="learn">
           <div className="card">
@@ -953,6 +1096,7 @@ export default function App() {
           [
             ['trade', 'Trade'],
             ['radar', 'Radar'],
+            ['wallet', 'Wallet'],
             ['details', 'Details'],
             ['learn', 'How it works'],
           ] as [View, string][]

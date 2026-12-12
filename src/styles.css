@@ -198,3 +198,17 @@ label { font-size: 13px; color: var(--muted); display: block; margin-top: 8px; }
   .mobile-nav button.on span { background: rgba(4,18,26,0.18); color: #04121a; border-color: transparent; }
   .toast { bottom: 92px; }
 }
+
+.wallet-view { display: grid; gap: 16px; }
+.wrap[data-view="wallet"] .layout,
+.wrap[data-view="wallet"] .beta-alert { display: none; }
+.result-card {
+  margin-top: 14px; border: 1px solid #134e4a; background: rgba(94,234,212,0.08);
+  border-radius: 14px; padding: 16px; display: grid; gap: 8px;
+}
+.result-head { color: var(--accent); font-weight: 800; font-size: 15px; }
+.result-card .btn { text-decoration: none; display: inline-flex; align-items: center; }
+@media (max-width: 920px) {
+  .mobile-nav { grid-template-columns: repeat(5, 1fr); }
+  .mobile-nav button { font-size: 11.5px; padding: 11px 1px; }
+}

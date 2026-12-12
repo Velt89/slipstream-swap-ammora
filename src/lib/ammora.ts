@@ -7,6 +7,7 @@ import {
   formatUnits,
   isAddress,
   type Address,
+  type Hex,
 } from 'viem'
 import {
   giwaSepoliaAutoRouteDeployment,
@@ -404,4 +405,123 @@ export function explorerAddress(a: string): string {
 }
 export function explorerTx(hash: string): string {
   return `${EXPLORER}/tx/${hash}`
+}
+
+export interface Holding {
+  launch: Launch
+  balance: bigint
+  /** WETH received if the whole balance were sold now (SDK quote), null if unreadable. */
+  sellValueWeth: bigint | null
+}
+
+export interface Portfolio {
+  eth: bigint
+  weth: bigint
+  holdings: Holding[]
+  /** Sum of sell-quote values of holdings (estimate, before slippage). */
+  holdingsValueWeth: bigint
+}
+
+/** Wallet portfolio across the discovered launches: ETH, WETH, token
+ *  holdings with live sell-quote values. All on-chain reads. */
+export async function readPortfolio(owner: Address, launches: Launch[]): Promise<Portfolio> {
+  const [eth, weth, ...balances] = await Promise.all([
+    publicClient.getBalance({ address: owner }),
+    publicClient.readContract({ address: WETH, abi: erc20Abi, functionName: 'balanceOf', args: [owner] }),
+    ...launches.map((l) =>
+      publicClient
+        .readContract({ address: l.token, abi: erc20Abi, functionName: 'balanceOf', args: [owner] })
+        .catch(() => 0n),
+    ),
+  ])
+  const held = launches
+    .map((launch, i) => ({ launch, balance: balances[i] as bigint }))
+    .filter((h) => h.balance > 0n)
+  const holdings: Holding[] = await Promise.all(
+    held.map(async (h) => {
+      let sellValueWeth: bigint | null = null
+      if (h.launch.statusCode === 1) {
+        try {
+          const q = await curveClient(h.launch.curve).quoteExactInput(h.balance, true)
+          sellValueWeth = q.amountOut
+        } catch {
+          sellValueWeth = null
+        }
+      }
+      return { ...h, sellValueWeth }
+    }),
+  )
+  holdings.sort((a, b) => Number((b.sellValueWeth ?? 0n) - (a.sellValueWeth ?? 0n)))
+  return {
+    eth,
+    weth: weth as bigint,
+    holdings,
+    holdingsValueWeth: holdings.reduce((sum, h) => sum + (h.sellValueWeth ?? 0n), 0n),
+  }
+}
+
+export interface SwapHistoryItem {
+  hash: Hex
+  blockNumber: bigint
+  launch: Launch
+  side: 'buy' | 'sell'
+  amountIn: bigint
+  amountOut: bigint
+  fee: bigint
+  amountLeft: bigint
+}
+
+const swapEvent = ammoraLaunchPoolV4Abi.find(
+  (x) => x.type === 'event' && x.name === 'Swap',
+) as Extract<(typeof ammoraLaunchPoolV4Abi)[number], { type: 'event' }>
+
+/** The wallet's curve swaps (Swap events where trader = wallet) across the
+ *  discovered curves, scanning backwards from head. Native-router swaps
+ *  (trader = router) are not in this list; the UI labels the scope. */
+export async function readSwapHistory(
+  owner: Address,
+  launches: Launch[],
+  maxBlocks = 200_000n,
+): Promise<{ items: SwapHistoryItem[]; scannedToBlock: bigint }> {
+  if (launches.length === 0) return { items: [], scannedToBlock: 0n }
+  const byCurve = new Map(launches.map((l) => [l.curve.toLowerCase(), l]))
+  const head = await publicClient.getBlockNumber()
+  const floor = head > maxBlocks ? head - maxBlocks : 0n
+  const items: SwapHistoryItem[] = []
+  let to = head
+  while (to > floor) {
+    const from = to - 9999n > floor ? to - 9999n : floor
+    const logs = await publicClient.getLogs({
+      address: launches.map((l) => l.curve),
+      event: swapEvent,
+      args: { trader: owner },
+      fromBlock: from,
+      toBlock: to,
+    })
+    for (const log of logs) {
+      const launch = byCurve.get(log.address.toLowerCase())
+      if (!launch || !log.transactionHash) continue
+      const a = log.args as {
+        baseForQuote: boolean
+        amountIn: bigint
+        amountOut: bigint
+        fee: bigint
+        amountLeft: bigint
+      }
+      items.push({
+        hash: log.transactionHash,
+        blockNumber: log.blockNumber ?? 0n,
+        launch,
+        side: a.baseForQuote ? 'sell' : 'buy',
+        amountIn: a.amountIn,
+        amountOut: a.amountOut,
+        fee: a.fee,
+        amountLeft: a.amountLeft,
+      })
+    }
+    if (from === floor) break
+    to = from - 1n
+  }
+  items.sort((a, b) => Number(b.blockNumber - a.blockNumber))
+  return { items, scannedToBlock: floor }
 }
