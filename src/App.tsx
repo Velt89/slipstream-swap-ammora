@@ -29,6 +29,8 @@ import {
   readBalances,
   readPortfolio,
   readSwapHistory,
+  planWrap,
+  planUnwrap,
   type Portfolio,
   type SwapHistoryItem,
   safetyFlags,
@@ -88,6 +90,8 @@ export default function App() {
   const [pfState, setPfState] = useState<'idle' | 'loading' | 'live' | 'error'>('idle')
   const [pfNote, setPfNote] = useState('')
   const [previewBuilder, setPreviewBuilder] = useState(false)
+  const [wrapAmount, setWrapAmount] = useState('0.01')
+  const [wrapBusy, setWrapBusy] = useState(false)
   const [localSwaps, setLocalSwaps] = useState<{ hash: string; summary: string; at: number }[]>(() => {
     try { return JSON.parse(localStorage.getItem('slipstream-swaps') ?? '[]') } catch { return [] }
   })
@@ -536,6 +540,24 @@ export default function App() {
     }
   }
 
+  async function doWrap(kind: 'wrap' | 'unwrap', amountWei: bigint) {
+    if (!wallet || amountWei <= 0n) return
+    setWrapBusy(true)
+    try {
+      const tx = kind === 'wrap' ? planWrap(amountWei) : planUnwrap(amountWei)
+      const hash = await simulateAndSend(wallet, tx)
+      showToast(`${kind === 'wrap' ? 'Wrapping' : 'Unwrapping'} ${fmt(amountWei, 18)} ${kind === 'wrap' ? 'ETH → WETH' : 'WETH → ETH'}…`)
+      await waitForSuccess(hash)
+      showToast(`${kind === 'wrap' ? 'Wrapped' : 'Unwrapped'} ${fmt(amountWei, 18)} — balances refreshed.`)
+      await refreshBalances()
+      if (view === 'wallet') void loadPortfolio()
+    } catch (e) {
+      showToast(friendlyError(e))
+    } finally {
+      setWrapBusy(false)
+    }
+  }
+
   async function executeMigrate() {
     if (!selected || !wallet) return
     setExecLog([])
@@ -767,6 +789,24 @@ export default function App() {
                     `No native ETH route for this curve (${route.reason}) — trading WETH directly on the curve.`}
                 </p>
 
+                {wallet && balances && side === 'buy' && effectivePayAsset === 'WETH' && (() => {
+                  let need = 0n
+                  try { need = parseUnits(amount || '0', 18) } catch { need = 0n }
+                  if (need <= balances.weth) return null
+                  const short = need - balances.weth
+                  return (
+                    <div className="alert" style={{ marginBottom: 10 }}>
+                      You have {fmt(balances.weth, 18)} WETH but this buy needs {fmt(need, 18)}. Only ETH?
+                      Wrap it 1:1 first — one transaction, you sign.
+                      <div className="exec-actions" style={{ marginTop: 8 }}>
+                        <button className="btn" disabled={wrapBusy || short > balances.eth} onClick={() => void doWrap('wrap', short)}>
+                          {wrapBusy ? 'Wrapping…' : `Wrap ${fmt(short, 18)} ETH → WETH`}
+                        </button>
+                        {short > balances.eth && <span className="small">Not enough ETH either (balance {fmt(balances.eth, 18)}) — lower the amount.</span>}
+                      </div>
+                    </div>
+                  )
+                })()}
                 <label>
                   You {side === 'buy' ? 'pay' : 'sell'} ({inSymbol})
                   {wallet && balances && (
@@ -1018,6 +1058,26 @@ export default function App() {
                 </div>
               </>
             )}
+          </div>
+
+          <div className="card">
+            <h2>Wrap / unwrap</h2>
+            <p className="small">
+              Curves trade WETH. If you only hold ETH, wrap it 1:1 here (canonical WETH contract, you sign,
+              simulated first). Sell proceeds arrive as WETH — unwrap back to ETH any time.
+            </p>
+            <div className="amount-row">
+              <input value={wrapAmount} onChange={(e) => setWrapAmount(e.target.value)} inputMode="decimal" />
+            </div>
+            <div className="exec-actions">
+              <button className="btn" disabled={!wallet || wrapBusy} onClick={() => { try { void doWrap('wrap', parseUnits(wrapAmount || '0', 18)) } catch { showToast('Enter a valid amount.') } }}>
+                {wrapBusy ? 'Working…' : 'Wrap ETH → WETH'}
+              </button>
+              <button className="btn secondary" disabled={!wallet || wrapBusy} onClick={() => { try { void doWrap('unwrap', parseUnits(wrapAmount || '0', 18)) } catch { showToast('Enter a valid amount.') } }}>
+                Unwrap WETH → ETH
+              </button>
+              {!wallet && <span className="small">Connect wallet to wrap.</span>}
+            </div>
           </div>
 
           <div className="card">

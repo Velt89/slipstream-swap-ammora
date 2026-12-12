@@ -5,6 +5,7 @@ import {
   fallback,
   erc20Abi,
   formatUnits,
+  encodeFunctionData,
   isAddress,
   type Address,
   type Hex,
@@ -524,4 +525,29 @@ export async function readSwapHistory(
   }
   items.sort((a, b) => Number(b.blockNumber - a.blockNumber))
   return { items, scannedToBlock: floor }
+}
+
+export const wethAbi = [
+  { type: 'function', name: 'deposit', stateMutability: 'payable', inputs: [], outputs: [] },
+  {
+    type: 'function',
+    name: 'withdraw',
+    stateMutability: 'nonpayable',
+    inputs: [{ name: 'wad', type: 'uint256' }],
+    outputs: [],
+  },
+] as const
+
+/** Wrap ETH -> WETH 1:1 on the canonical WETH contract (user signs). */
+export function planWrap(amount: bigint): { to: Address; data: Hex; value: bigint } {
+  return { to: WETH, data: encodeFunctionData({ abi: wethAbi, functionName: 'deposit' }), value: amount }
+}
+
+/** Unwrap WETH -> ETH 1:1 on the canonical WETH contract (user signs). */
+export function planUnwrap(amount: bigint): { to: Address; data: Hex; value: bigint } {
+  return {
+    to: WETH,
+    data: encodeFunctionData({ abi: wethAbi, functionName: 'withdraw', args: [amount] }),
+    value: 0n,
+  }
 }
