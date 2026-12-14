@@ -578,3 +578,48 @@ export function planUnwrap(amount: bigint): { to: Address; data: Hex; value: big
     value: 0n,
   }
 }
+
+export interface CurveActivityItem {
+  hash: Hex
+  blockNumber: bigint
+  trader: Address
+  side: 'buy' | 'sell'
+  amountIn: bigint
+  amountOut: bigint
+}
+
+/** Recent swaps by anyone on one curve (Swap events, ~100k blocks back). */
+export async function readCurveActivity(launch: Launch, maxBlocks = 100_000n): Promise<CurveActivityItem[]> {
+  const head = await publicClient.getBlockNumber()
+  const floor = head > maxBlocks ? head - maxBlocks : 0n
+  const ranges: { from: bigint; to: bigint }[] = []
+  let to = head
+  while (to > floor) {
+    const from = to - 9999n > floor ? to - 9999n : floor
+    ranges.push({ from, to })
+    if (from === floor) break
+    to = from - 1n
+  }
+  const results = await Promise.all(
+    ranges.map((r) =>
+      publicClient.getLogs({ address: launch.curve, event: swapEvent, fromBlock: r.from, toBlock: r.to }).catch(() => []),
+    ),
+  )
+  const items: CurveActivityItem[] = []
+  for (const logs of results) {
+    for (const log of logs) {
+      if (!log.transactionHash) continue
+      const a = log.args as { trader: Address; baseForQuote: boolean; amountIn: bigint; amountOut: bigint }
+      items.push({
+        hash: log.transactionHash,
+        blockNumber: log.blockNumber ?? 0n,
+        trader: a.trader,
+        side: a.baseForQuote ? 'sell' : 'buy',
+        amountIn: a.amountIn,
+        amountOut: a.amountOut,
+      })
+    }
+  }
+  items.sort((a, b) => Number(b.blockNumber - a.blockNumber))
+  return items.slice(0, 20)
+}

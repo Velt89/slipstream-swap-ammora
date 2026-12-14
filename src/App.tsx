@@ -31,6 +31,8 @@ import {
   readSwapHistory,
   planWrap,
   planUnwrap,
+  readCurveActivity,
+  type CurveActivityItem,
   type Portfolio,
   type SwapHistoryItem,
   safetyFlags,
@@ -92,6 +94,12 @@ export default function App() {
   const [previewBuilder, setPreviewBuilder] = useState(false)
   const [wrapAmount, setWrapAmount] = useState('0.01')
   const [wrapBusy, setWrapBusy] = useState(false)
+  const [activity, setActivity] = useState<CurveActivityItem[]>([])
+  const [activityState, setActivityState] = useState<'idle' | 'loading' | 'live'>('idle')
+  const [watchlist, setWatchlist] = useState<string[]>(() => {
+    try { return JSON.parse(localStorage.getItem('slipstream-watchlist') ?? '[]') } catch { return [] }
+  })
+  const [watchOnly, setWatchOnly] = useState(false)
   const [localSwaps, setLocalSwaps] = useState<{ hash: string; summary: string; at: number }[]>(() => {
     try { return JSON.parse(localStorage.getItem('slipstream-swaps') ?? '[]') } catch { return [] }
   })
@@ -150,13 +158,13 @@ export default function App() {
         l.symbol.toLowerCase().includes(q) ||
         l.curve.toLowerCase().includes(q) ||
         l.token.toLowerCase().includes(q),
-    )
+    ).filter((l) => !watchOnly || watchlist.includes(l.curve.toLowerCase()))
     const arr = [...filtered]
     if (sortMode === 'graduation') arr.sort((a, b) => graduationPct(b) - graduationPct(a))
     if (sortMode === 'newest') arr.sort((a, b) => Number(b.blockNumber - a.blockNumber))
     if (sortMode === 'reserve') arr.sort((a, b) => (b.quoteReserve > a.quoteReserve ? 1 : -1))
     return arr
-  }, [launches, search, sortMode])
+  }, [launches, search, sortMode, watchOnly, watchlist])
 
   const selectCurve = useCallback((curve: string) => {
     setSelectedCurve(curve)
@@ -276,6 +284,25 @@ export default function App() {
   useEffect(() => {
     if (view === 'wallet') void loadPortfolio()
   }, [view, loadPortfolio])
+
+  useEffect(() => {
+    if (!selected) return
+    let cancelled = false
+    setActivityState('loading')
+    readCurveActivity(selected)
+      .then((items) => { if (!cancelled) { setActivity(items); setActivityState('live') } })
+      .catch(() => { if (!cancelled) setActivityState('live') })
+    return () => { cancelled = true }
+  }, [selected?.curve])
+
+  const toggleWatch = (curve: string) => {
+    setWatchlist((prev) => {
+      const key = curve.toLowerCase()
+      const next = prev.includes(key) ? prev.filter((c) => c !== key) : [...prev, key]
+      try { localStorage.setItem('slipstream-watchlist', JSON.stringify(next)) } catch { /* display only */ }
+      return next
+    })
+  }
 
   // Native route resolution per selected curve (read on-chain, never assumed).
   useEffect(() => {
@@ -727,6 +754,11 @@ export default function App() {
             <button className="btn secondary small-btn" onClick={() => void load()}>↻ Refresh</button>
           </div>
           <p className="small">{loadNote}</p>
+          <div className="exec-actions" style={{ marginBottom: 8 }}>
+            <button className={`tab ${watchOnly ? 'on' : ''}`} onClick={() => setWatchOnly(!watchOnly)}>
+              ★ Watchlist ({watchlist.length})
+            </button>
+          </div>
           <input
             className="search"
             placeholder="Search name, symbol, or address…"
@@ -802,6 +834,16 @@ export default function App() {
                 <div className="swap-head">
                   <h2>{selected.name} <span className="badge">{selected.symbol}</span></h2>
                   <span className={`badge ${selected.statusCode === 1 ? 'good' : 'warn'}`}>{statusLabel(selected.statusCode)}</span>
+                  <span className="tab-spacer" />
+                  <button className="btn secondary small-btn" title="Watchlist" onClick={() => toggleWatch(selected.curve)}>
+                    {watchlist.includes(selected.curve.toLowerCase()) ? '★ Watching' : '☆ Watch'}
+                  </button>
+                  <button className="btn secondary small-btn" onClick={() => {
+                    const link = `${window.location.origin}${window.location.pathname}?curve=${selected.curve}`
+                    void navigator.clipboard?.writeText(link).then(() => showToast('Curve link copied — share it anywhere.'))
+                  }}>
+                    Copy link
+                  </button>
                 </div>
                 {safetyFlags(selected).map((f) => (
                   <div key={f.text} className={`alert ${f.level === 'bad' ? 'bad' : ''}`} style={{ marginBottom: 10 }}>{f.text}</div>
@@ -1044,6 +1086,28 @@ export default function App() {
                     <div className="kv"><span>Your {selected.symbol}</span><b>{fmt(balances.token, selected.decimals)}</b></div>
                   </>
                 )}
+              </div>
+
+              <div className="card activity-card">
+                <h2>Recent activity</h2>
+                {activityState === 'loading' && <p className="small">Reading recent swaps on this curve…</p>}
+                {activityState === 'live' && activity.length === 0 && (
+                  <p className="small">No swaps on this curve in the last ~100k blocks yet. First trade could be yours.</p>
+                )}
+                {activity.map((a) => (
+                  <div key={a.hash} className="kv">
+                    <span>
+                      <span className={`badge ${a.side === 'buy' ? 'good' : 'warn'}`}>{a.side === 'buy' ? 'Buy' : 'Sell'}</span>{' '}
+                      <span className="mono">{shortAddr(a.trader)}</span> · block {a.blockNumber.toString()}
+                    </span>
+                    <b>
+                      {a.side === 'buy'
+                        ? `${fmt(a.amountIn, 18)} WETH → ${fmt(a.amountOut, selected.decimals)} ${selected.symbol}`
+                        : `${fmt(a.amountIn, selected.decimals)} ${selected.symbol} → ${fmt(a.amountOut, 18)} WETH`}
+                      {' '}<a href={explorerTx(a.hash)} target="_blank" rel="noreferrer">↗</a>
+                    </b>
+                  </div>
+                ))}
               </div>
             </>
           )}
