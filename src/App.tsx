@@ -95,7 +95,7 @@ export default function App() {
   const [wrapAmount, setWrapAmount] = useState('0.01')
   const [wrapBusy, setWrapBusy] = useState(false)
   const [activity, setActivity] = useState<CurveActivityItem[]>([])
-  const [activityState, setActivityState] = useState<'idle' | 'loading' | 'live'>('idle')
+  const [activityState, setActivityState] = useState<'idle' | 'loading' | 'live' | 'error'>('idle')
   const [watchlist, setWatchlist] = useState<string[]>(() => {
     try { return JSON.parse(localStorage.getItem('slipstream-watchlist') ?? '[]') } catch { return [] }
   })
@@ -288,10 +288,14 @@ export default function App() {
   useEffect(() => {
     if (!selected) return
     let cancelled = false
+    // Clear the previous curve's rows first: they would otherwise render
+    // under the new token's symbol/decimals while the scan runs (and
+    // forever if the scan fails).
+    setActivity([])
     setActivityState('loading')
     readCurveActivity(selected)
       .then((items) => { if (!cancelled) { setActivity(items); setActivityState('live') } })
-      .catch(() => { if (!cancelled) setActivityState('live') })
+      .catch(() => { if (!cancelled) setActivityState('error') })
     return () => { cancelled = true }
   }, [selected?.curve])
 
@@ -840,7 +844,10 @@ export default function App() {
                   </button>
                   <button className="btn secondary small-btn" onClick={() => {
                     const link = `${window.location.origin}${window.location.pathname}?curve=${selected.curve}`
-                    void navigator.clipboard?.writeText(link).then(() => showToast('Curve link copied — share it anywhere.'))
+                    if (!navigator.clipboard) { showToast(`Copy unavailable — curve link: ${link}`); return }
+                    void navigator.clipboard.writeText(link)
+                      .then(() => showToast('Curve link copied — share it anywhere.'))
+                      .catch(() => showToast(`Copy failed — curve link: ${link}`))
                   }}>
                     Copy link
                   </button>
@@ -1094,8 +1101,11 @@ export default function App() {
                 {activityState === 'live' && activity.length === 0 && (
                   <p className="small">No swaps on this curve in the last ~100k blocks yet. First trade could be yours.</p>
                 )}
-                {activity.map((a) => (
-                  <div key={a.hash} className="kv">
+                {activityState === 'error' && (
+                  <p className="small">Recent activity could not be read right now — trading and quotes are unaffected.</p>
+                )}
+                {activityState === 'live' && activity.map((a, i) => (
+                  <div key={`${a.hash}-${a.blockNumber.toString()}-${i}`} className="kv">
                     <span>
                       <span className={`badge ${a.side === 'buy' ? 'good' : 'warn'}`}>{a.side === 'buy' ? 'Buy' : 'Sell'}</span>{' '}
                       <span className="mono">{shortAddr(a.trader)}</span> · block {a.blockNumber.toString()}
