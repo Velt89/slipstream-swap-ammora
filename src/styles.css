@@ -174,8 +174,17 @@ label { font-size: 13px; color: var(--muted); display: block; margin-top: 8px; }
   h1 { font-size: 24px; }
   .logo { width: 44px; height: 44px; font-size: 23px; }
   .steps { grid-template-columns: 1fr; }
-  .kv b { word-break: normal; overflow-wrap: anywhere; font-size: 12.5px; }
-  .kv span { flex-shrink: 0; }
+  /* Long kv labels must wrap instead of squeezing the value into a
+     character-wide column (graduation before/after row at 360px). */
+  .kv { align-items: baseline; }
+  .kv b { word-break: normal; overflow-wrap: anywhere; font-size: 12.5px; min-width: 0; }
+  .kv span { flex: 1 1 auto; min-width: 0; }
+  /* 16px inputs stop iOS Safari auto-zooming the page on focus. */
+  input, select { font-size: 16px; }
+  .amount-row input, .paste-row input { min-width: 0; }
+  /* Touch targets: small buttons and tabs were ~28-35px tall. */
+  .btn.small-btn { padding: 10px 14px; }
+  .tab { padding: 11px 16px; }
   /* Mobile: one focused screen at a time */
   .wrap[data-view="trade"] .radar { display: none; }
   .wrap[data-view="radar"] .token-list { grid-template-columns: 1fr; max-height: none; }
