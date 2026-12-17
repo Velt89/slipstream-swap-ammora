@@ -247,7 +247,11 @@ async function enrichAll(
 async function discoverViaDataApi(maxLaunches: number): Promise<Launch[]> {
   const client = new AmmoraDataApiClient(DATA_API_URL)
   const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), 2500)
+  // 1.5s: the log-scan fallback (wave + enrichment) measures ~1.1s and
+  // re-reads the same on-chain values, so waiting longer than this for a
+  // slow/dead Data API only delays first paint. A healthy API that
+  // answers inside the window still wins; a slower one falls back.
+  const timer = setTimeout(() => controller.abort(), 1500)
   try {
     const items: Awaited<ReturnType<typeof client.getLaunches>>['items'] = []
     let cursor: string | undefined
@@ -330,7 +334,7 @@ async function discoverViaLogScan(
 }
 
 /**
- * Discover launches: Data API primary (7s abort), LaunchCreated log scan
+ * Discover launches: Data API primary (1.5s abort), LaunchCreated log scan
  * fallback. Either way, all displayed/traded values are on-chain reads.
  */
 export async function discoverLaunches(
@@ -338,11 +342,16 @@ export async function discoverLaunches(
   maxChunks = 120,
   onProgress?: (scanned: number, found: number) => void,
 ): Promise<DiscoveryResult> {
-  const head = await publicClient.getBlockNumber()
+  // Head block runs concurrently with the Data API attempt: it is only
+  // needed for the log-scan range and the provenance note, and awaiting
+  // it first serialised a full RPC round trip ahead of discovery.
+  const headPromise = publicClient.getBlockNumber()
+  headPromise.catch(() => {}) // awaited below; avoid unhandled rejection
   try {
     onProgress?.(0, 0)
     const launches = await discoverViaDataApi(maxLaunches)
     if (launches.length === 0) throw new Error('Data API candidates could not be read on-chain')
+    const head = await headPromise
     return {
       launches,
       head,
@@ -350,6 +359,7 @@ export async function discoverLaunches(
       sourceNote: `Discovery: Ammora Data API (SDK AmmoraDataApiClient), ${launches.length} V4 launches; graduation/status/reserves re-read on-chain at head block ${head.toString()}.`,
     }
   } catch (apiError) {
+    const head = await headPromise
     const { launches, scannedChunks, fromBlock } = await discoverViaLogScan(
       maxLaunches,
       maxChunks,
