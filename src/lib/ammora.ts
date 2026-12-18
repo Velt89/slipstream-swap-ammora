@@ -415,7 +415,15 @@ export function fmt(amount: bigint, decimals: number, maxFrac = 6): string {
   const s = formatUnits(amount, decimals)
   const [i, f = ''] = s.split('.')
   const intPart = i.replace(/\B(?=(\d{3})+(?!\d))/g, ',')
-  return f ? `${intPart}.${f.slice(0, maxFrac).replace(/0+$/, '') || '0'}` : intPart
+  if (!f) return intPart
+  const frac = f.slice(0, maxFrac).replace(/0+$/, '')
+  if (frac) return `${intPart}.${frac}`
+  if (amount === 0n) return `${intPart}.0`
+  // Non-zero but below the display precision (e.g. a 2e-8 WETH sell
+  // proceeds/fee): show 4 significant digits instead of a misleading 0.0.
+  const firstSig = f.search(/[1-9]/)
+  const sig = f.slice(0, firstSig + 4).replace(/0+$/, '')
+  return `${intPart}.${sig}`
 }
 
 export function shortAddr(a?: string | null): string {

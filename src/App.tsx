@@ -58,6 +58,7 @@ interface QuoteState {
   spotQuote: AmmoraV4ExactInputQuote | null
   amountIn: bigint
   side: Side
+  curve: string
 }
 
 interface ExecResult {
@@ -145,8 +146,27 @@ export default function App() {
     const n = Number(slippage)
     return isFinite(n) && n >= 0 && n <= 20 ? Math.round(n * 100) : 100
   }, [slippage])
-  const minOut = quoteState
-    ? (quoteState.quote.amountOut * BigInt(10000 - slippageBps)) / 10000n
+  const slippageValid = slippage.trim() !== '' && isFinite(Number(slippage)) && Number(slippage) >= 0 && Number(slippage) <= 20
+  // Label the tolerance actually used (bps), not the raw typed text: an
+  // invalid/out-of-range entry falls back to 1%, and 0.001% rounds to 0 bps.
+  const slippagePctLabel = String(slippageBps / 100)
+  // A quote is only usable while it still matches the current curve, side
+  // and amount. Editing the amount or flipping side must not leave the old
+  // quote displayed (with new symbols) or sendable at the old amount.
+  const parsedAmountIn = useMemo(() => {
+    try { return parseUnits(amount || '0', inDecimals) } catch { return null }
+  }, [amount, inDecimals])
+  const activeQuote =
+    quoteState &&
+    selected &&
+    quoteState.curve.toLowerCase() === selected.curve.toLowerCase() &&
+    quoteState.side === side &&
+    parsedAmountIn !== null &&
+    quoteState.amountIn === parsedAmountIn
+      ? quoteState
+      : null
+  const minOut = activeQuote
+    ? (activeQuote.quote.amountOut * BigInt(10000 - slippageBps)) / 10000n
     : 0n
 
   const sortedLaunches = useMemo(() => {
@@ -167,6 +187,7 @@ export default function App() {
   }, [launches, search, sortMode, watchOnly, watchlist])
 
   const selectCurve = useCallback((curve: string) => {
+    quoteSeq.current++
     setSelectedCurve(curve)
     setView('trade')
     setQuoteState(null)
@@ -375,18 +396,22 @@ export default function App() {
 
   // Debounced live quote via the SDK curve client.
   const fetchQuote = useCallback(async () => {
-    if (!selected || !trading) return
+    if (!selected || !trading) { quoteSeq.current++; return }
     let amountIn: bigint
     try {
       amountIn = parseUnits(amount || '0', inDecimals)
     } catch {
+      quoteSeq.current++
       setQuoteErr('Enter a valid amount.')
       setQuoteState(null)
+      setQuoting(false)
       return
     }
     if (amountIn <= 0n) {
+      quoteSeq.current++
       setQuoteState(null)
       setQuoteErr('')
+      setQuoting(false)
       return
     }
     const seq = ++quoteSeq.current
@@ -403,7 +428,7 @@ export default function App() {
         spotQuote = await client.quoteExactInput(small, baseForQuote).catch(() => null)
       }
       if (seq !== quoteSeq.current) return
-      setQuoteState({ quote, fill, spotQuote, amountIn, side })
+      setQuoteState({ quote, fill, spotQuote, amountIn, side, curve: selected.curve })
       setQuoteErr('')
     } catch (e) {
       if (seq !== quoteSeq.current) return
@@ -509,8 +534,12 @@ export default function App() {
   }
 
   async function executeSwap() {
-    if (!selected || !wallet || !quoteState) return
-    const { fill, amountIn } = quoteState
+    if (!selected || !wallet) return
+    if (!activeQuote) {
+      showToast('Amount or side changed since the last quote — wait for the fresh quote before sending.')
+      return
+    }
+    const { fill, amountIn } = activeQuote
     if (fill.kind === 'terminal-dust' || fill.kind === 'partial') {
       showToast('This quote cannot be sent safely — see the fill explanation under the quote.')
       return
@@ -552,7 +581,7 @@ export default function App() {
       }
       plan = await buildPlan(amountIn, freshFill)
       log(
-        `Fresh quote: receive ≈ ${fmt(plan.quote.amountOut, outDecimals)} ${outSymbol}, min out ${fmt(plan.quote.minimumAmountOut, outDecimals)} after ${slippage}% slippage${freshFill.kind === 'graduation-boundary' ? `, refund ≈ ${fmt(freshFill.refundableAmountIn, inDecimals)} ${inSymbol} unfilled at the graduation boundary` : ''}.`,
+        `Fresh quote: receive ≈ ${fmt(plan.quote.amountOut, outDecimals)} ${outSymbol}, min out ${fmt(plan.quote.minimumAmountOut, outDecimals)} after ${slippagePctLabel}% slippage${freshFill.kind === 'graduation-boundary' ? `, refund ≈ ${fmt(freshFill.refundableAmountIn, inDecimals)} ${inSymbol} unfilled at the graduation boundary` : ''}.`,
       )
 
       setExecStep('simulating')
@@ -581,7 +610,7 @@ export default function App() {
             requestedAmountIn: amountIn,
             minimumAmountOut: plan.quote.minimumAmountOut,
           })
-          summary = `Received ${fmt(parsed.amountOut, outDecimals)} ${outSymbol}; consumed ${fmt(parsed.consumedAmountIn, inDecimals)} ${inSymbol}${parsed.amountLeft > 0n ? `, returned ${fmt(parsed.amountLeft, inDecimals)} ${inSymbol} unfilled` : ''}; fee ${fmt(parsed.fee, inDecimals)} ${inSymbol}.`
+          summary = `Received ${fmt(parsed.amountOut, outDecimals)} ${outSymbol}; consumed ${fmt(parsed.consumedAmountIn, inDecimals)} ${inSymbol}${parsed.amountLeft > 0n ? `, returned ${fmt(parsed.amountLeft, inDecimals)} ${inSymbol} unfilled` : ''}; fee ${fmt(parsed.fee, 18)} WETH.`
         } catch {
           detail = 'Receipt confirmed, but the curve Swap event could not be reconciled with the plan — verify amounts on the explorer.'
         }
@@ -665,12 +694,12 @@ export default function App() {
   }
 
   const busy = !['idle', 'done', 'error'].includes(execStep)
-  const fillBlocked = quoteState && (quoteState.fill.kind === 'terminal-dust' || quoteState.fill.kind === 'partial')
+  const fillBlocked = activeQuote && (activeQuote.fill.kind === 'terminal-dust' || activeQuote.fill.kind === 'partial')
 
   // Slip visualizer math (estimates from SDK quotes; quote numbers authoritative).
   const slip = useMemo(() => {
-    if (!quoteState || !selected) return null
-    const { quote, spotQuote, fill } = quoteState
+    if (!activeQuote || !selected) return null
+    const { quote, spotQuote, fill } = activeQuote
     const consumed = fill.consumedAmountIn
     if (consumed === 0n || quote.amountOut === 0n) return null
     const inHuman = Number(formatUnits(consumed, inDecimals))
@@ -687,20 +716,22 @@ export default function App() {
     const impactPct =
       spot && spot > 0 ? (side === 'buy' ? (effective / spot - 1) * 100 : (1 - effective / spot) * 100) : null
     return { effective, spot, impactPct }
-  }, [quoteState, selected, inDecimals, outDecimals, side])
+  }, [activeQuote, selected, inDecimals, outDecimals, side])
 
   const gradAfter = useMemo(() => {
-    if (!selected || !quoteState) return null
+    if (!selected || !activeQuote) return null
+    // Fee is always quote-asset (WETH) denominated: buys add consumed-fee
+    // to the reserve, sells remove amountOut+fee from it.
     const delta =
       side === 'buy'
-        ? quoteState.fill.consumedAmountIn - quoteState.quote.fee
-        : -(quoteState.quote.amountOut + quoteState.quote.fee)
+        ? activeQuote.fill.consumedAmountIn - activeQuote.quote.fee
+        : -(activeQuote.quote.amountOut + activeQuote.quote.fee)
     const after = selected.quoteReserve + delta
     return {
       before: graduationPct(selected),
       after: graduationPct({ quoteReserve: after > 0n ? after : 0n, migrationQuoteThreshold: selected.migrationQuoteThreshold }),
     }
-  }, [selected, quoteState, side])
+  }, [selected, activeQuote, side])
 
   return (
     <div className="wrap" data-view={view}>
@@ -918,33 +949,34 @@ export default function App() {
                 )}
                 <label>Slippage tolerance (%)</label>
                 <input type="number" min={0} max={20} step={0.1} value={slippage} onChange={(e) => setSlippage(e.target.value)} disabled={!trading} />
+                {!slippageValid && <p className="small">Slippage must be 0–20% — using {slippagePctLabel}% until fixed.</p>}
 
                 <div className="quote-box">
                   {quoting && <p className="small">Quoting live via SDK curve client…</p>}
                   {quoteErr && <div className="alert bad">{quoteErr}</div>}
-                  {quoteState && trading && (
+                  {activeQuote && trading && (
                     <>
-                      <div className="kv"><span>You receive (est.)</span><b>{fmt(quoteState.quote.amountOut, outDecimals)} {outSymbol}</b></div>
-                      <div className="kv"><span>Min. received after {slippage}% slippage</span><b>{fmt(minOut, outDecimals)} {outSymbol}</b></div>
-                      <div className="kv"><span>Curve fee</span><b>{fmt(quoteState.quote.fee, inDecimals)} {inSymbol} ({(selected.feeBps / 100).toFixed(2)}%)</b></div>
-                      <div className="kv"><span>Quote block</span><b>{quoteState.quote.asOfBlock.toString()}</b></div>
-                      {quoteState.fill.kind === 'graduation-boundary' && (
+                      <div className="kv"><span>You receive (est.)</span><b>{fmt(activeQuote.quote.amountOut, outDecimals)} {outSymbol}</b></div>
+                      <div className="kv"><span>Min. received after {slippagePctLabel}% slippage</span><b>{fmt(minOut, outDecimals)} {outSymbol}</b></div>
+                      <div className="kv"><span>Curve fee</span><b>{fmt(activeQuote.quote.fee, 18)} WETH ({(selected.feeBps / 100).toFixed(2)}%)</b></div>
+                      <div className="kv"><span>Quote block</span><b>{activeQuote.quote.asOfBlock.toString()}</b></div>
+                      {activeQuote.fill.kind === 'graduation-boundary' && (
                         <div className="alert good" style={{ marginTop: 10 }}>
                           <b>Graduation boundary.</b> This buy is larger than the curve can fill: it will consume{' '}
-                          <b>{fmt(quoteState.fill.consumedAmountIn, inDecimals)} {inSymbol}</b> and refund{' '}
-                          <b>{fmt(quoteState.fill.refundableAmountIn, inDecimals)} {inSymbol}</b> in the same transaction,
+                          <b>{fmt(activeQuote.fill.consumedAmountIn, inDecimals)} {inSymbol}</b> and refund{' '}
+                          <b>{fmt(activeQuote.fill.refundableAmountIn, inDecimals)} {inSymbol}</b> in the same transaction,
                           completing the terminal fill. Partial fill is enabled for this trade only, per the SDK fill
                           classifier — never globally. After confirmation the curve becomes Ready to migrate.
                         </div>
                       )}
-                      {quoteState.fill.kind === 'partial' && (
+                      {activeQuote.fill.kind === 'partial' && (
                         <div className="alert bad" style={{ marginTop: 10 }}>
-                          <b>Partial fill — not sent.</b> Only {fmt(quoteState.fill.consumedAmountIn, inDecimals)} of{' '}
-                          {fmt(quoteState.fill.requestedAmountIn, inDecimals)} {inSymbol} can fill, and this is not the
+                          <b>Partial fill — not sent.</b> Only {fmt(activeQuote.fill.consumedAmountIn, inDecimals)} of{' '}
+                          {fmt(activeQuote.fill.requestedAmountIn, inDecimals)} {inSymbol} can fill, and this is not the
                           graduation boundary, so Slipstream keeps the order strict. Try a smaller amount.
                         </div>
                       )}
-                      {quoteState.fill.kind === 'terminal-dust' && (
+                      {activeQuote.fill.kind === 'terminal-dust' && (
                         <div className="alert bad" style={{ marginTop: 10 }}>
                           <b>Terminal dust — not sent.</b> The remaining curve output rounds below one raw token unit,
                           so this buy would receive zero. Wait for migration to the graduated pool.
@@ -952,6 +984,7 @@ export default function App() {
                       )}
                     </>
                   )}
+                  {trading && quoteState && !activeQuote && !quoteErr && <p className="small">Amount or side changed — re-quoting before this can be sent…</p>}
                   {trading && !quoteState && !quoting && !quoteErr && <p className="small">Enter an amount for a live quote.</p>}
                 </div>
 
@@ -961,7 +994,7 @@ export default function App() {
                   ) : (
                     <button
                       className="btn big"
-                      disabled={!trading || !quoteState || !!fillBlocked || busy}
+                      disabled={!trading || !activeQuote || !!fillBlocked || busy}
                       onClick={() => void executeSwap()}
                     >
                       {busy ? `Working… (${execStep})` : `${side === 'buy' ? 'Buy' : 'Sell'} ${selected.symbol} with ${effectivePayAsset}`}
@@ -1020,7 +1053,7 @@ export default function App() {
 
               <div className="card slip-card">
                 <h2>See your slip</h2>
-                {slip && quoteState ? (
+                {slip && activeQuote ? (
                   <>
                     <div className="kv"><span>Spot price (small-trade estimate)</span><b>{slip.spot ? `${fmtPrice(slip.spot)} ETH / ${selected.symbol}` : '—'}</b></div>
                     <div className="kv"><span>Your effective price</span><b>{fmtPrice(slip.effective)} ETH / {selected.symbol}</b></div>
@@ -1030,8 +1063,8 @@ export default function App() {
                         {slip.impactPct !== null ? `${slip.impactPct.toFixed(2)}%` : '—'}
                       </b>
                     </div>
-                    <div className="kv"><span>Fee</span><b>{fmt(quoteState.quote.fee, inDecimals)} {inSymbol}</b></div>
-                    <div className="kv"><span>Min. out ({slippage}% slippage)</span><b>{fmt(minOut, outDecimals)} {outSymbol}</b></div>
+                    <div className="kv"><span>Fee</span><b>{fmt(activeQuote.quote.fee, 18)} WETH</b></div>
+                    <div className="kv"><span>Min. out ({slippagePctLabel}% slippage)</span><b>{fmt(minOut, outDecimals)} {outSymbol}</b></div>
                     {slip.spot && (
                       <svg className="slip-chart" viewBox="0 0 320 64" role="img" aria-label="Spot versus effective price">
                         {(() => {
