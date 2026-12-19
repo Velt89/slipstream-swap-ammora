@@ -446,28 +446,40 @@ export interface Holding {
 }
 
 export interface Portfolio {
+  /** Address these balances belong to — the UI must never render them
+   *  under a different (newly connected/previewed) address. */
+  owner: Address
   eth: bigint
   weth: bigint
   holdings: Holding[]
-  /** Sum of sell-quote values of holdings (estimate, before slippage). */
+  /** Sum of sell-quote values of holdings (estimate, before slippage).
+   *  Holdings without a live sell quote contribute 0 — see UI note. */
   holdingsValueWeth: bigint
+  /** Token balance reads that failed: those holdings (if any) are
+   *  missing above, so holdings/total may be understated. Never
+   *  silently treat a failed read as a zero balance. */
+  unreadableBalances: number
 }
 
 /** Wallet portfolio across the discovered launches: ETH, WETH, token
  *  holdings with live sell-quote values. All on-chain reads. */
 export async function readPortfolio(owner: Address, launches: Launch[]): Promise<Portfolio> {
+  // One row per curve even if discovery/deep-link ever duplicates one —
+  // a duplicated launch would double-count the same token balance.
+  const unique = [...new Map(launches.map((l) => [l.curve.toLowerCase(), l])).values()]
   const [eth, weth, ...balances] = await Promise.all([
     publicClient.getBalance({ address: owner }),
     publicClient.readContract({ address: WETH, abi: erc20Abi, functionName: 'balanceOf', args: [owner] }),
-    ...launches.map((l) =>
+    ...unique.map((l) =>
       publicClient
         .readContract({ address: l.token, abi: erc20Abi, functionName: 'balanceOf', args: [owner] })
-        .catch(() => 0n),
+        .catch(() => null),
     ),
   ])
-  const held = launches
-    .map((launch, i) => ({ launch, balance: balances[i] as bigint }))
-    .filter((h) => h.balance > 0n)
+  const unreadableBalances = balances.filter((b) => b === null).length
+  const held = unique
+    .map((launch, i) => ({ launch, balance: balances[i] as bigint | null }))
+    .filter((h): h is { launch: Launch; balance: bigint } => h.balance !== null && h.balance > 0n)
   const holdings: Holding[] = await Promise.all(
     held.map(async (h) => {
       let sellValueWeth: bigint | null = null
@@ -482,17 +494,26 @@ export async function readPortfolio(owner: Address, launches: Launch[]): Promise
       return { ...h, sellValueWeth }
     }),
   )
-  holdings.sort((a, b) => Number((b.sellValueWeth ?? 0n) - (a.sellValueWeth ?? 0n)))
+  holdings.sort((a, b) => {
+    const av = a.sellValueWeth ?? 0n
+    const bv = b.sellValueWeth ?? 0n
+    return bv > av ? 1 : bv < av ? -1 : 0
+  })
   return {
+    owner,
     eth,
     weth: weth as bigint,
     holdings,
     holdingsValueWeth: holdings.reduce((sum, h) => sum + (h.sellValueWeth ?? 0n), 0n),
+    unreadableBalances,
   }
 }
 
 export interface SwapHistoryItem {
   hash: Hex
+  /** Log index within the tx: one tx can contain several curve swaps,
+   *  so hash alone is not a unique row key. */
+  logIndex: number | null
   blockNumber: bigint
   launch: Launch
   side: 'buy' | 'sell'
@@ -513,12 +534,15 @@ export async function readSwapHistory(
   owner: Address,
   launches: Launch[],
   maxBlocks = 200_000n,
-): Promise<{ items: SwapHistoryItem[]; scannedToBlock: bigint }> {
-  if (launches.length === 0) return { items: [], scannedToBlock: 0n }
-  const byCurve = new Map(launches.map((l) => [l.curve.toLowerCase(), l]))
+): Promise<{ items: SwapHistoryItem[]; scannedToBlock: bigint; failedChunks: number; totalChunks: number }> {
+  const unique = [...new Map(launches.map((l) => [l.curve.toLowerCase(), l])).values()]
+  if (unique.length === 0) return { items: [], scannedToBlock: 0n, failedChunks: 0, totalChunks: 0 }
+  const byCurve = new Map(unique.map((l) => [l.curve.toLowerCase(), l]))
   const head = await publicClient.getBlockNumber()
   const floor = head > maxBlocks ? head - maxBlocks : 0n
   const items: SwapHistoryItem[] = []
+  let failedChunks = 0
+  let totalChunks = 0
   // Parallel waves of 10 chunks (100k blocks) instead of sequential.
   let waveTop = head
   while (waveTop > floor) {
@@ -530,18 +554,22 @@ export async function readSwapHistory(
       if (from === floor) break
       to = from - 1n
     }
+    totalChunks += ranges.length
     const results = await Promise.all(
       ranges.map((r) =>
         publicClient.getLogs({
-          address: launches.map((l) => l.curve),
+          address: unique.map((l) => l.curve),
           event: swapEvent,
           args: { trader: owner },
           fromBlock: r.from,
           toBlock: r.to,
-        }).catch(() => []),
+        }).catch(() => null),
       ),
     )
     for (const logs of results) {
+      // A failed chunk is unknown history, not empty history: count it
+      // so the UI never claims a complete scan / "no swaps found".
+      if (logs === null) { failedChunks++; continue }
       for (const log of logs) {
         const launch = byCurve.get(log.address.toLowerCase())
         if (!launch || !log.transactionHash) continue
@@ -554,6 +582,7 @@ export async function readSwapHistory(
         }
         items.push({
           hash: log.transactionHash,
+          logIndex: log.logIndex ?? null,
           blockNumber: log.blockNumber ?? 0n,
           launch,
           side: a.baseForQuote ? 'sell' : 'buy',
@@ -569,7 +598,7 @@ export async function readSwapHistory(
     waveTop = lowest - 1n
   }
   items.sort((a, b) => Number(b.blockNumber - a.blockNumber))
-  return { items, scannedToBlock: floor }
+  return { items, scannedToBlock: floor, failedChunks, totalChunks }
 }
 
 export const wethAbi = [

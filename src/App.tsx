@@ -90,6 +90,10 @@ export default function App() {
   const [portfolio, setPortfolio] = useState<Portfolio | null>(null)
   const [history, setHistory] = useState<SwapHistoryItem[]>([])
   const [historyFloor, setHistoryFloor] = useState<bigint>(0n)
+  const [historyState, setHistoryState] = useState<'idle' | 'loading' | 'live' | 'error'>('idle')
+  const [historyFor, setHistoryFor] = useState('')
+  const [historyFailedChunks, setHistoryFailedChunks] = useState(0)
+  const pfSeq = useRef(0)
   const [pfState, setPfState] = useState<'idle' | 'loading' | 'live' | 'error'>('idle')
   const [pfNote, setPfNote] = useState('')
   const [previewBuilder, setPreviewBuilder] = useState(false)
@@ -279,27 +283,54 @@ export default function App() {
   }, [load])
 
   const portfolioAddress = wallet || (previewBuilder ? BUILDER_WALLET : '')
+  // Portfolio/history are only ever rendered for the address they were
+  // read for: switching preview -> connected wallet (or a launches
+  // refresh racing a slower earlier load) must not leave the previous
+  // address's balances, wrap MAX amounts or swap rows on screen.
+  const activePortfolio =
+    portfolio && portfolioAddress && portfolio.owner.toLowerCase() === portfolioAddress.toLowerCase()
+      ? portfolio
+      : null
+  const activeHistory =
+    portfolioAddress && historyFor.toLowerCase() === portfolioAddress.toLowerCase() ? history : []
   const loadPortfolio = useCallback(async () => {
     if (!portfolioAddress || launches.length === 0) return
+    const seq = ++pfSeq.current
+    const address = portfolioAddress as Address
     setPfState('loading')
+    setHistoryState('loading')
+    setHistory([])
+    setHistoryFloor(0n)
+    setHistoryFailedChunks(0)
+    setHistoryFor(address)
     try {
       // Balances/holdings first (fast multicall) — history scan is slow and
       // must never block the portfolio from showing.
-      const pf = await readPortfolio(portfolioAddress as Address, launches)
+      const pf = await readPortfolio(address, launches)
+      if (pfSeq.current !== seq) return
       setPortfolio(pf)
       setPfState('live')
       setPfNote('')
     } catch (e) {
+      if (pfSeq.current !== seq) return
+      setPortfolio(null)
       setPfState('error')
       setPfNote(friendlyError(e))
+      setHistoryState('idle')
       return
     }
-    readSwapHistory(portfolioAddress as Address, launches)
+    readSwapHistory(address, launches)
       .then((hist) => {
+        if (pfSeq.current !== seq) return
         setHistory(hist.items)
         setHistoryFloor(hist.scannedToBlock)
+        setHistoryFailedChunks(hist.failedChunks)
+        setHistoryState('live')
       })
-      .catch(() => { /* history is best-effort; portfolio already shown */ })
+      .catch(() => {
+        // A failed scan is unknown history, not "no swaps found".
+        if (pfSeq.current === seq) setHistoryState('error')
+      })
   }, [portfolioAddress, launches])
 
   useEffect(() => {
@@ -1183,18 +1214,30 @@ export default function App() {
             )}
             {pfState === 'loading' && <p>Reading balances, holdings and swap history on-chain…</p>}
             {pfState === 'error' && <div className="alert bad">Portfolio read failed: {pfNote}</div>}
-            {portfolio && pfState !== 'loading' && (
+            {activePortfolio && pfState !== 'loading' && (
               <>
-                <div className="kv"><span>ETH</span><b>{fmt(portfolio.eth, 18)}</b></div>
-                <div className="kv"><span>WETH</span><b>{fmt(portfolio.weth, 18)}</b></div>
-                <div className="kv"><span>Holdings value (sell-quote est.)</span><b>{fmt(portfolio.holdingsValueWeth, 18)} WETH</b></div>
-                <div className="kv"><span>Total (ETH + WETH + holdings)</span><b>{fmt(portfolio.eth + portfolio.weth + portfolio.holdingsValueWeth, 18)} ETH-equiv.</b></div>
+                <div className="kv"><span>ETH</span><b>{fmt(activePortfolio.eth, 18)}</b></div>
+                <div className="kv"><span>WETH</span><b>{fmt(activePortfolio.weth, 18)}</b></div>
+                <div className="kv"><span>Holdings value (sell-quote est.)</span><b>{fmt(activePortfolio.holdingsValueWeth, 18)} WETH</b></div>
+                <div className="kv"><span>Total (ETH + WETH + holdings)</span><b>{fmt(activePortfolio.eth + activePortfolio.weth + activePortfolio.holdingsValueWeth, 18)} ETH-equiv.</b></div>
+                {(activePortfolio.unreadableBalances > 0 ||
+                  activePortfolio.holdings.some((h) => h.sellValueWeth === null)) && (
+                  <p className="small">
+                    Holdings value excludes{' '}
+                    {activePortfolio.holdings.filter((h) => h.sellValueWeth === null).length} holding(s) without a
+                    live curve sell quote
+                    {activePortfolio.unreadableBalances > 0
+                      ? ` and ${activePortfolio.unreadableBalances} token balance(s) that could not be read`
+                      : ''}
+                    {' '}— the total may be understated.
+                  </p>
+                )}
                 <h3 style={{ marginTop: 16 }}>Token holdings</h3>
-                {portfolio.holdings.length === 0 && (
+                {activePortfolio.holdings.length === 0 && activePortfolio.unreadableBalances === 0 && (
                   <p className="small">No holdings among the {launches.length} discovered launches yet. Buy from the Trade tab and it appears here.</p>
                 )}
                 <div className="token-list" style={{ maxHeight: 'none' }}>
-                  {portfolio.holdings.map((h) => (
+                  {activePortfolio.holdings.map((h) => (
                     <button key={h.launch.curve} className="token-row" onClick={() => selectCurve(h.launch.curve)}>
                       <span className="token-main">
                         <b>{h.launch.name}</b> <span className="badge">{h.launch.symbol}</span>
@@ -1202,7 +1245,11 @@ export default function App() {
                       </span>
                       <span className="token-meta small">
                         {fmt(h.balance, h.launch.decimals)} {h.launch.symbol}
-                        {h.sellValueWeth !== null ? ` · sell value ≈ ${fmt(h.sellValueWeth, 18)} WETH` : ' · sell value unreadable'}
+                        {h.sellValueWeth !== null
+                          ? ` · sell value ≈ ${fmt(h.sellValueWeth, 18)} WETH`
+                          : h.launch.statusCode !== 1
+                            ? ` · curve ${statusLabel(h.launch.statusCode).toLowerCase()} — no curve sell quote`
+                            : ' · sell value unreadable'}
                         {` · ${graduationPct(h.launch).toFixed(1)}% graduated`}
                       </span>
                     </button>
@@ -1218,17 +1265,17 @@ export default function App() {
               Curves trade WETH. If you only hold ETH, wrap it 1:1 here (canonical WETH contract, you sign,
               simulated first). Sell proceeds arrive as WETH — unwrap back to ETH any time.
             </p>
-            {portfolio && (
-              <p className="small">Balance: {fmt(portfolio.eth, 18)} ETH · {fmt(portfolio.weth, 18)} WETH</p>
+            {activePortfolio && (
+              <p className="small">Balance: {fmt(activePortfolio.eth, 18)} ETH · {fmt(activePortfolio.weth, 18)} WETH</p>
             )}
             <div className="amount-row">
               <input value={wrapAmount} onChange={(e) => setWrapAmount(e.target.value)} inputMode="decimal" />
-              <button className="btn secondary" disabled={!portfolio} title="All ETH except a gas reserve"
-                onClick={() => portfolio && setWrapAmount(formatUnits(portfolio.eth > MAX_ETH_GAS_RESERVE ? portfolio.eth - MAX_ETH_GAS_RESERVE : 0n, 18))}>
+              <button className="btn secondary" disabled={!activePortfolio} title="All ETH except a gas reserve"
+                onClick={() => activePortfolio && setWrapAmount(formatUnits(activePortfolio.eth > MAX_ETH_GAS_RESERVE ? activePortfolio.eth - MAX_ETH_GAS_RESERVE : 0n, 18))}>
                 MAX ETH
               </button>
-              <button className="btn secondary" disabled={!portfolio} title="All WETH"
-                onClick={() => portfolio && setWrapAmount(formatUnits(portfolio.weth, 18))}>
+              <button className="btn secondary" disabled={!activePortfolio} title="All WETH"
+                onClick={() => activePortfolio && setWrapAmount(formatUnits(activePortfolio.weth, 18))}>
                 MAX WETH
               </button>
             </div>
@@ -1257,15 +1304,27 @@ export default function App() {
               </>
             )}
             <h3 style={{ marginTop: 14 }}>On-chain curve swaps</h3>
-            {pfState === 'live' && history.length === 0 && (
+            {portfolioAddress && historyState === 'loading' && (
+              <p className="small">Scanning the last ~200k blocks for this wallet's curve swaps…</p>
+            )}
+            {portfolioAddress && historyState === 'error' && (
+              <p className="small">Swap-history scan failed — history is unknown, not empty. Refresh to retry.</p>
+            )}
+            {portfolioAddress && historyState === 'live' && historyFailedChunks > 0 && (
+              <p className="small">
+                History scan incomplete: {historyFailedChunks} block range(s) could not be read, so swaps in
+                those ranges may be missing below. Refresh to retry.
+              </p>
+            )}
+            {portfolioAddress && historyState === 'live' && historyFailedChunks === 0 && activeHistory.length === 0 && (
               <p className="small">
                 No curve swaps found for this wallet in the last ~200k blocks
                 {historyFloor > 0n ? ` (scanned back to block ${historyFloor.toString()})` : ''} across the discovered
                 curves. Native-router swaps are not in this list.
               </p>
             )}
-            {history.map((h) => (
-              <div key={h.hash} className="kv">
+            {activeHistory.map((h, i) => (
+              <div key={`${h.hash}-${h.logIndex ?? h.blockNumber.toString()}-${i}`} className="kv">
                 <span>
                   <span className={`badge ${h.side === 'buy' ? 'good' : 'warn'}`}>{h.side === 'buy' ? 'Bought' : 'Sold'}</span>{' '}
                   {h.launch.symbol} · block {h.blockNumber.toString()}
