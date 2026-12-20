@@ -110,7 +110,13 @@ export default function App() {
   })
 
   const [wallet, setWallet] = useState<Address | ''>('')
-  const [balances, setBalances] = useState<{ eth: bigint; weth: bigint; token: bigint } | null>(null)
+  // Balances carry the owner + token they were read for: MAX and the
+  // balance notes must never use a previous wallet's or token's numbers
+  // after a switch, before the fresh read lands.
+  const [balances, setBalances] = useState<{
+    owner: Address; tokenAddress: Address; eth: bigint; weth: bigint; token: bigint
+  } | null>(null)
+  const balSeq = useRef(0)
 
   const [side, setSide] = useState<Side>('buy')
   const [payAsset, setPayAsset] = useState<PayAsset>('ETH')
@@ -140,6 +146,12 @@ export default function App() {
     [launches, selectedCurve],
   )
   const trading = selected?.statusCode === 1
+  const activeBalances =
+    balances && wallet && selected &&
+    balances.owner.toLowerCase() === wallet.toLowerCase() &&
+    balances.tokenAddress.toLowerCase() === selected.token.toLowerCase()
+      ? balances
+      : null
   const nativeAvailable = !!route && route !== 'loading' && !!route.route
   const effectivePayAsset: PayAsset = nativeAvailable ? payAsset : 'WETH'
   const inDecimals = side === 'buy' ? 18 : (selected?.decimals ?? 18)
@@ -160,6 +172,14 @@ export default function App() {
   const parsedAmountIn = useMemo(() => {
     try { return parseUnits(amount || '0', inDecimals) } catch { return null }
   }, [amount, inDecimals])
+  // parseUnits accepts negatives and truncates sub-wei dust to 0, so
+  // validity is "parses AND above zero", not just "parses".
+  const parsedWrapAmount = useMemo(() => {
+    try {
+      const v = parseUnits(wrapAmount || '0', 18)
+      return v > 0n ? v : null
+    } catch { return null }
+  }, [wrapAmount])
   const activeQuote =
     quoteState &&
     selected &&
@@ -412,10 +432,15 @@ export default function App() {
 
   const refreshBalances = useCallback(async () => {
     if (!wallet || !selected) return
+    const seq = ++balSeq.current
+    const owner = wallet
+    const tokenAddress = selected.token
     try {
-      setBalances(await readBalances(wallet, selected.token))
+      const fresh = await readBalances(owner, tokenAddress)
+      // A slower earlier read must not overwrite a newer wallet/token's.
+      if (balSeq.current === seq) setBalances({ owner, tokenAddress, ...fresh })
     } catch {
-      /* balances are display-only */
+      /* balances are display-only; the 15s interval retries */
     }
   }, [wallet, selected])
 
@@ -503,14 +528,14 @@ export default function App() {
   }
 
   function onMax() {
-    if (!balances || !selected) return
+    if (!activeBalances || !selected) return
     if (side === 'sell') {
-      setAmount(formatUnits(balances.token, selected.decimals))
+      setAmount(formatUnits(activeBalances.token, selected.decimals))
     } else if (effectivePayAsset === 'ETH') {
-      const usable = balances.eth > MAX_ETH_GAS_RESERVE ? balances.eth - MAX_ETH_GAS_RESERVE : 0n
+      const usable = activeBalances.eth > MAX_ETH_GAS_RESERVE ? activeBalances.eth - MAX_ETH_GAS_RESERVE : 0n
       setAmount(formatUnits(usable, 18))
     } else {
-      setAmount(formatUnits(balances.weth, 18))
+      setAmount(formatUnits(activeBalances.weth, 18))
     }
   }
 
@@ -664,29 +689,68 @@ export default function App() {
   }
 
   async function doWrap(kind: 'wrap' | 'unwrap', amountWei: bigint) {
-    if (!wallet || amountWei <= 0n) return
+    if (!wallet || wrapBusy) return
+    // parseUnits accepts negatives and truncates sub-wei dust to 0:
+    // never let those (or a plain 0) fail silently with no feedback.
+    if (amountWei <= 0n) {
+      showToast('Enter an amount above zero.')
+      return
+    }
     setWrapBusy(true)
     try {
+      // Fresh balance read BEFORE sending: validates the amount against
+      // the real balance (not a stale MAX/display value) and gives the
+      // exact WETH target to poll for after confirmation. Capturing
+      // "before" after the receipt raced the 15s interval refresh: if
+      // that already showed the new balance, the poll waited the full
+      // ~30s and still claimed "synced" without ever seeing a move.
+      const tokenForRead = selected?.token ?? WETH
+      const before = await readBalances(wallet, tokenForRead).catch(() => null)
+      if (before) {
+        setBalances({ owner: wallet, tokenAddress: tokenForRead, ...before })
+        if (kind === 'wrap' && amountWei >= before.eth) {
+          showToast(
+            amountWei > before.eth
+              ? `That exceeds your ETH balance (${fmt(before.eth, 18)} ETH). Lower the amount.`
+              : 'That wraps your whole ETH balance \u2014 keep some back for gas (MAX ETH does this).',
+          )
+          return
+        }
+        if (kind === 'unwrap' && amountWei > before.weth) {
+          showToast(`That exceeds your WETH balance (${fmt(before.weth, 18)} WETH). Lower the amount.`)
+          return
+        }
+        if (kind === 'unwrap' && before.eth === 0n) {
+          showToast('You need a little ETH for gas to unwrap \u2014 this wallet has none.')
+          return
+        }
+      }
+      const targetWeth = before
+        ? kind === 'wrap' ? before.weth + amountWei : before.weth - amountWei
+        : null
       const tx = kind === 'wrap' ? planWrap(amountWei) : planUnwrap(amountWei)
       const hash = await simulateAndSend(wallet, tx)
-      showToast(`${kind === 'wrap' ? 'Wrapping' : 'Unwrapping'} ${fmt(amountWei, 18)} ${kind === 'wrap' ? 'ETH → WETH' : 'WETH → ETH'}…`)
+      showToast(`${kind === 'wrap' ? 'Wrapping' : 'Unwrapping'} ${fmt(amountWei, 18)} ${kind === 'wrap' ? 'ETH \u2192 WETH' : 'WETH \u2192 ETH'}\u2026`)
       await waitForSuccess(hash)
-      // RPC nodes can lag a block or two behind the receipt — poll until
-      // the WETH balance actually moves instead of showing stale 0.
-      const before = balances?.weth
-      for (let i = 0; i < 15; i++) {
-        await refreshBalances()
-        if (selected) {
-          const fresh = await readBalances(wallet, selected.token).catch(() => null)
-          if (fresh) {
-            setBalances(fresh)
-            if (before === undefined || fresh.weth !== before) break
-          }
+      // RPC nodes can lag a block or two behind the receipt \u2014 poll until
+      // the WETH balance reaches the exact expected target.
+      let synced = false
+      for (let i = 0; i < 10 && !synced; i++) {
+        const fresh = await readBalances(wallet, tokenForRead).catch(() => null)
+        if (fresh) {
+          setBalances({ owner: wallet, tokenAddress: tokenForRead, ...fresh })
+          synced = targetWeth === null || fresh.weth === targetWeth
         }
-        await new Promise((r) => setTimeout(r, 2000))
+        if (!synced) await new Promise((r) => setTimeout(r, 2000))
       }
-      showToast(`${kind === 'wrap' ? 'Wrapped' : 'Unwrapped'} ${fmt(amountWei, 18)} — balance synced.`)
-      void loadPortfolio()
+      showToast(
+        synced
+          ? `${kind === 'wrap' ? 'Wrapped' : 'Unwrapped'} ${fmt(amountWei, 18)} \u2014 balance synced.`
+          : `${kind === 'wrap' ? 'Wrapped' : 'Unwrapped'} ${fmt(amountWei, 18)} \u2014 confirmed on-chain; balance still syncing, refresh in a moment.`,
+      )
+      // Only reload the portfolio (incl. the slow history scan) when it
+      // is on screen; entering the Wallet tab reloads it anyway.
+      if (view === 'wallet') void loadPortfolio()
     } catch (e) {
       showToast(friendlyError(e))
     } finally {
@@ -945,35 +1009,35 @@ export default function App() {
                     `No native ETH route for this curve (${route.reason}) — trading WETH directly on the curve.`}
                 </p>
 
-                {wallet && balances && side === 'buy' && effectivePayAsset === 'WETH' && (() => {
+                {wallet && activeBalances && side === 'buy' && effectivePayAsset === 'WETH' && (() => {
                   let need = 0n
                   try { need = parseUnits(amount || '0', 18) } catch { need = 0n }
-                  if (need <= balances.weth) return null
-                  const short = need - balances.weth
+                  if (need <= activeBalances.weth) return null
+                  const short = need - activeBalances.weth
                   return (
                     <div className="alert" style={{ marginBottom: 10 }}>
-                      You have {fmt(balances.weth, 18)} WETH but this buy needs {fmt(need, 18)}. Only ETH?
+                      You have {fmt(activeBalances.weth, 18)} WETH but this buy needs {fmt(need, 18)}. Only ETH?
                       Wrap it 1:1 first — one transaction, you sign.
                       <div className="exec-actions" style={{ marginTop: 8 }}>
-                        <button className="btn" disabled={wrapBusy || short > balances.eth} onClick={() => void doWrap('wrap', short)}>
+                        <button className="btn" disabled={wrapBusy || short >= activeBalances.eth} onClick={() => void doWrap('wrap', short)}>
                           {wrapBusy ? 'Wrapping…' : `Wrap ${fmt(short, 18)} ETH → WETH`}
                         </button>
-                        {short > balances.eth && <span className="small">Not enough ETH either (balance {fmt(balances.eth, 18)}) — lower the amount.</span>}
+                        {short >= activeBalances.eth && <span className="small">Not enough ETH once gas is counted (balance {fmt(activeBalances.eth, 18)}) — lower the amount.</span>}
                       </div>
                     </div>
                   )
                 })()}
                 <label>
                   You {side === 'buy' ? 'pay' : 'sell'} ({inSymbol})
-                  {wallet && balances && (
+                  {wallet && activeBalances && (
                     <span className="balance-note">
-                      {' '}· balance {fmt(side === 'sell' ? balances.token : effectivePayAsset === 'ETH' ? balances.eth : balances.weth, inDecimals)} {inSymbol}
+                      {' '}· balance {fmt(side === 'sell' ? activeBalances.token : effectivePayAsset === 'ETH' ? activeBalances.eth : activeBalances.weth, inDecimals)} {inSymbol}
                     </span>
                   )}
                 </label>
                 <div className="amount-row">
                   <input value={amount} onChange={(e) => setAmount(e.target.value)} inputMode="decimal" disabled={!trading} />
-                  <button className="btn secondary" onClick={onMax} disabled={!wallet || !balances || !trading}>MAX</button>
+                  <button className="btn secondary" onClick={onMax} disabled={!wallet || !activeBalances || !trading}>MAX</button>
                 </div>
                 {side === 'buy' && effectivePayAsset === 'ETH' && (
                   <p className="small">MAX keeps 0.001 ETH back for gas. Native buys also reserve 0.0002 ETH for gas in the SDK plan check.</p>
@@ -1070,8 +1134,8 @@ export default function App() {
                     <div className="result-head">✓ Swap result</div>
                     <b>{execResult.summary}</b>
                     {execResult.detail && <div className="small">{execResult.detail}</div>}
-                    {balances && (
-                      <div className="kv"><span>Your {selected.symbol} now</span><b>{fmt(balances.token, selected.decimals)}</b></div>
+                    {activeBalances && (
+                      <div className="kv"><span>Your {selected.symbol} now</span><b>{fmt(activeBalances.token, selected.decimals)}</b></div>
                     )}
                     <div className="exec-actions">
                       <button className="btn" onClick={() => setView('wallet')}>View wallet portfolio</button>
@@ -1150,11 +1214,11 @@ export default function App() {
                 <div className="kv"><span>Token</span><b className="mono"><a href={explorerAddress(selected.token)} target="_blank" rel="noreferrer">{shortAddr(selected.token)} ↗</a></b></div>
                 <div className="kv"><span>Creator</span><b className="mono"><a href={explorerAddress(selected.creator)} target="_blank" rel="noreferrer">{shortAddr(selected.creator)} ↗</a></b></div>
                 <div className="kv"><span>WETH (from SDK deployment)</span><b className="mono"><a href={explorerAddress(WETH)} target="_blank" rel="noreferrer">{shortAddr(WETH)} ↗</a></b></div>
-                {wallet && balances && (
+                {wallet && activeBalances && (
                   <>
-                    <div className="kv"><span>Your ETH</span><b>{fmt(balances.eth, 18)}</b></div>
-                    <div className="kv"><span>Your WETH</span><b>{fmt(balances.weth, 18)}</b></div>
-                    <div className="kv"><span>Your {selected.symbol}</span><b>{fmt(balances.token, selected.decimals)}</b></div>
+                    <div className="kv"><span>Your ETH</span><b>{fmt(activeBalances.eth, 18)}</b></div>
+                    <div className="kv"><span>Your WETH</span><b>{fmt(activeBalances.weth, 18)}</b></div>
+                    <div className="kv"><span>Your {selected.symbol}</span><b>{fmt(activeBalances.token, selected.decimals)}</b></div>
                   </>
                 )}
               </div>
@@ -1266,24 +1330,33 @@ export default function App() {
               simulated first). Sell proceeds arrive as WETH — unwrap back to ETH any time.
             </p>
             {activePortfolio && (
-              <p className="small">Balance: {fmt(activePortfolio.eth, 18)} ETH · {fmt(activePortfolio.weth, 18)} WETH</p>
+              <p className="small">
+                Balance{wallet ? '' : ' (preview wallet)'}: {fmt(activePortfolio.eth, 18)} ETH · {fmt(activePortfolio.weth, 18)} WETH
+              </p>
             )}
             <div className="amount-row">
               <input value={wrapAmount} onChange={(e) => setWrapAmount(e.target.value)} inputMode="decimal" />
-              <button className="btn secondary" disabled={!activePortfolio} title="All ETH except a gas reserve"
+              {/* MAX amounts only ever come from the connected wallet's own
+                  portfolio — never the read-only builder preview. */}
+              <button className="btn secondary" disabled={!wallet || !activePortfolio} title="All ETH except a gas reserve"
                 onClick={() => activePortfolio && setWrapAmount(formatUnits(activePortfolio.eth > MAX_ETH_GAS_RESERVE ? activePortfolio.eth - MAX_ETH_GAS_RESERVE : 0n, 18))}>
                 MAX ETH
               </button>
-              <button className="btn secondary" disabled={!activePortfolio} title="All WETH"
+              <button className="btn secondary" disabled={!wallet || !activePortfolio} title="All WETH"
                 onClick={() => activePortfolio && setWrapAmount(formatUnits(activePortfolio.weth, 18))}>
                 MAX WETH
               </button>
             </div>
+            {wrapAmount.trim() !== '' && parsedWrapAmount === null && (
+              <p className="small">Enter an amount above zero (up to 18 decimal places).</p>
+            )}
             <div className="exec-actions">
-              <button className="btn" disabled={!wallet || wrapBusy} onClick={() => { try { void doWrap('wrap', parseUnits(wrapAmount || '0', 18)) } catch { showToast('Enter a valid amount.') } }}>
+              <button className="btn" disabled={!wallet || wrapBusy || parsedWrapAmount === null}
+                onClick={() => { if (parsedWrapAmount !== null) void doWrap('wrap', parsedWrapAmount) }}>
                 {wrapBusy ? 'Working…' : 'Wrap ETH → WETH'}
               </button>
-              <button className="btn secondary" disabled={!wallet || wrapBusy} onClick={() => { try { void doWrap('unwrap', parseUnits(wrapAmount || '0', 18)) } catch { showToast('Enter a valid amount.') } }}>
+              <button className="btn secondary" disabled={!wallet || wrapBusy || parsedWrapAmount === null}
+                onClick={() => { if (parsedWrapAmount !== null) void doWrap('unwrap', parsedWrapAmount) }}>
                 Unwrap WETH → ETH
               </button>
               {!wallet && <span className="small">Connect wallet to wrap.</span>}
