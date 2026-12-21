@@ -101,12 +101,35 @@ export default function App() {
   const [wrapBusy, setWrapBusy] = useState(false)
   const [activity, setActivity] = useState<CurveActivityItem[]>([])
   const [activityState, setActivityState] = useState<'idle' | 'loading' | 'live' | 'error'>('idle')
+  const [activityFailedChunks, setActivityFailedChunks] = useState(0)
+  // Bumped on every successful discovery refresh (incl. the post-swap
+  // reload) so Recent activity re-scans even when the selected curve
+  // did not change — otherwise your own confirmed swap never appears
+  // until you switch curves away and back.
+  const [activityNonce, setActivityNonce] = useState(0)
   const [watchlist, setWatchlist] = useState<string[]>(() => {
-    try { return JSON.parse(localStorage.getItem('slipstream-watchlist') ?? '[]') } catch { return [] }
+    // Validate shape, not just parseability: a non-array (or checksummed
+    // / duplicate / non-address entries) would crash .includes/.filter,
+    // inflate the count, or never match the lowercase filter.
+    try {
+      const raw: unknown = JSON.parse(localStorage.getItem('slipstream-watchlist') ?? '[]')
+      if (!Array.isArray(raw)) return []
+      return [...new Set(raw.filter((c): c is string => typeof c === 'string' && isAddress(c)).map((c) => c.toLowerCase()))]
+    } catch { return [] }
   })
   const [watchOnly, setWatchOnly] = useState(false)
   const [localSwaps, setLocalSwaps] = useState<{ hash: string; summary: string; at: number }[]>(() => {
-    try { return JSON.parse(localStorage.getItem('slipstream-swaps') ?? '[]') } catch { return [] }
+    try {
+      const raw: unknown = JSON.parse(localStorage.getItem('slipstream-swaps') ?? '[]')
+      if (!Array.isArray(raw)) return []
+      return raw.filter(
+        (r): r is { hash: string; summary: string; at: number } =>
+          !!r && typeof r === 'object' &&
+          typeof (r as { hash?: unknown }).hash === 'string' &&
+          typeof (r as { summary?: unknown }).summary === 'string' &&
+          typeof (r as { at?: unknown }).at === 'number',
+      )
+    } catch { return [] }
   })
 
   const [wallet, setWallet] = useState<Address | ''>('')
@@ -241,6 +264,7 @@ export default function App() {
       } catch { /* cache is display-only */ }
       setLoadState('live')
       setLoadNote(sourceNote)
+      setActivityNonce((n) => n + 1)
       const deep = new URLSearchParams(window.location.search).get('curve')
       if (deep && isAddress(deep)) {
         const hit = found.find((l) => l.curve.toLowerCase() === deep.toLowerCase())
@@ -364,12 +388,17 @@ export default function App() {
     // under the new token's symbol/decimals while the scan runs (and
     // forever if the scan fails).
     setActivity([])
+    setActivityFailedChunks(0)
     setActivityState('loading')
     readCurveActivity(selected)
-      .then((items) => { if (!cancelled) { setActivity(items); setActivityState('live') } })
+      .then(({ items, failedChunks }) => {
+        if (!cancelled) { setActivity(items); setActivityFailedChunks(failedChunks); setActivityState('live') }
+      })
       .catch(() => { if (!cancelled) setActivityState('error') })
     return () => { cancelled = true }
-  }, [selected?.curve])
+    // activityNonce: re-scan on discovery refresh / post-swap reload
+    // even when the curve itself is unchanged.
+  }, [selected?.curve, activityNonce])
 
   const toggleWatch = (curve: string) => {
     setWatchlist((prev) => {
@@ -941,7 +970,15 @@ export default function App() {
                 </button>
               )
             })}
-            {loadState === 'live' && sortedLaunches.length === 0 && <p className="small">No launches match your search.</p>}
+            {loadState === 'live' && sortedLaunches.length === 0 && (
+              <p className="small">
+                {watchOnly && !search.trim()
+                  ? watchlist.length === 0
+                    ? 'No watched curves yet — open a curve and tap ☆ Watch.'
+                    : `None of your ${watchlist.length} watched curve${watchlist.length === 1 ? ' is' : 's are'} in the latest discovery list (newest launches only). Paste its address below to open it, or turn the watchlist filter off.`
+                  : 'No launches match your search.'}
+              </p>
+            )}
           </div>
           <div className="paste-box">
             <label>Trade a curve by address</label>
@@ -1226,14 +1263,20 @@ export default function App() {
               <div className="card activity-card">
                 <h2>Recent activity</h2>
                 {activityState === 'loading' && <p className="small">Reading recent swaps on this curve…</p>}
-                {activityState === 'live' && activity.length === 0 && (
+                {activityState === 'live' && activity.length === 0 && activityFailedChunks === 0 && (
                   <p className="small">No swaps on this curve in the last ~100k blocks yet. First trade could be yours.</p>
+                )}
+                {activityState === 'live' && activityFailedChunks > 0 && (
+                  <p className="small">
+                    Activity scan incomplete — {activityFailedChunks} block range{activityFailedChunks === 1 ? '' : 's'} could not be read,
+                    so recent swaps may be missing{activity.length === 0 ? ' (this does not mean there were none)' : ''}. Refresh to retry.
+                  </p>
                 )}
                 {activityState === 'error' && (
                   <p className="small">Recent activity could not be read right now — trading and quotes are unaffected.</p>
                 )}
-                {activityState === 'live' && activity.map((a, i) => (
-                  <div key={`${a.hash}-${a.blockNumber.toString()}-${i}`} className="kv">
+                {activityState === 'live' && activity.map((a) => (
+                  <div key={`${a.hash}-${a.logIndex ?? a.blockNumber.toString()}`} className="kv">
                     <span>
                       <span className={`badge ${a.side === 'buy' ? 'good' : 'warn'}`}>{a.side === 'buy' ? 'Buy' : 'Sell'}</span>{' '}
                       <span className="mono">{shortAddr(a.trader)}</span> · block {a.blockNumber.toString()}

@@ -628,6 +628,9 @@ export function planUnwrap(amount: bigint): { to: Address; data: Hex; value: big
 
 export interface CurveActivityItem {
   hash: Hex
+  /** Log index within the tx: one tx can contain several curve swaps,
+   *  so hash alone is not a unique row key or sort tie-break. */
+  logIndex: number | null
   blockNumber: bigint
   trader: Address
   side: 'buy' | 'sell'
@@ -635,8 +638,14 @@ export interface CurveActivityItem {
   amountOut: bigint
 }
 
-/** Recent swaps by anyone on one curve (Swap events, ~100k blocks back). */
-export async function readCurveActivity(launch: Launch, maxBlocks = 100_000n): Promise<CurveActivityItem[]> {
+/** Recent swaps by anyone on one curve (Swap events, ~100k blocks back).
+ *  A failed chunk is unknown activity, not empty activity: it is counted
+ *  so the UI never claims "no swaps yet" off a scan that never landed
+ *  (same rule as readSwapHistory). Throws only if every chunk failed. */
+export async function readCurveActivity(
+  launch: Launch,
+  maxBlocks = 100_000n,
+): Promise<{ items: CurveActivityItem[]; failedChunks: number; totalChunks: number }> {
   const head = await publicClient.getBlockNumber()
   const floor = head > maxBlocks ? head - maxBlocks : 0n
   const ranges: { from: bigint; to: bigint }[] = []
@@ -649,16 +658,19 @@ export async function readCurveActivity(launch: Launch, maxBlocks = 100_000n): P
   }
   const results = await Promise.all(
     ranges.map((r) =>
-      publicClient.getLogs({ address: launch.curve, event: swapEvent, fromBlock: r.from, toBlock: r.to }).catch(() => []),
+      publicClient.getLogs({ address: launch.curve, event: swapEvent, fromBlock: r.from, toBlock: r.to }).catch(() => null),
     ),
   )
   const items: CurveActivityItem[] = []
+  let failedChunks = 0
   for (const logs of results) {
+    if (logs === null) { failedChunks++; continue }
     for (const log of logs) {
       if (!log.transactionHash) continue
       const a = log.args as { trader: Address; baseForQuote: boolean; amountIn: bigint; amountOut: bigint }
       items.push({
         hash: log.transactionHash,
+        logIndex: log.logIndex ?? null,
         blockNumber: log.blockNumber ?? 0n,
         trader: a.trader,
         side: a.baseForQuote ? 'sell' : 'buy',
@@ -667,6 +679,10 @@ export async function readCurveActivity(launch: Launch, maxBlocks = 100_000n): P
       })
     }
   }
-  items.sort((a, b) => Number(b.blockNumber - a.blockNumber))
-  return items.slice(0, 20)
+  if (failedChunks === ranges.length) throw new Error('Activity log scan failed on every chunk.')
+  items.sort(
+    (a, b) =>
+      Number(b.blockNumber - a.blockNumber) || (b.logIndex ?? 0) - (a.logIndex ?? 0),
+  )
+  return { items: items.slice(0, 20), failedChunks, totalChunks: ranges.length }
 }
