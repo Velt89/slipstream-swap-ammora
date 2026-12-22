@@ -221,3 +221,52 @@ label { font-size: 13px; color: var(--muted); display: block; margin-top: 8px; }
   .mobile-nav { grid-template-columns: repeat(5, 1fr); }
   .mobile-nav button { font-size: 11.5px; padding: 11px 1px; }
 }
+
+/* Mobile audit 2026-12-22: untrusted token names/symbols and error hashes
+   are long unbroken strings — without anywhere-wrapping one expanded the
+   whole page to 584px on a 320px phone. */
+.card, .layout > *, .trade-col > *, .token-row, .token-main, .swap-head h2 { min-width: 0; }
+.alert, .small, h2, h3, .token-main b, .token-meta, .result-card, .learn p,
+.kv span, .toast { overflow-wrap: anywhere; }
+.badge { max-width: 100%; overflow-wrap: anywhere; }
+/* Explorer links in kv rows were 11x17px tap targets. */
+.kv a { display: inline-block; padding: 8px 6px; margin: -8px -2px; }
+
+@media (max-width: 920px) {
+  /* Compact header: brand sub-line + SDK badge pushed the swap card to
+     ~400px down a 640px phone screen. */
+  .brand-sub2, .sdk-badge { display: none; }
+  .top { padding-top: 6px; }
+  .beta-alert { padding: 9px 11px; }
+  .btn.small-btn, .tab { min-height: 44px; }
+  /* Equal nav columns: the Radar count badge widened its column to 67px
+     and squeezed the rest to 49px at 320px. Badge now floats in the
+     corner; labels stay on one line. */
+  .mobile-nav { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+  .mobile-nav button { min-width: 0; white-space: nowrap; min-height: 44px; }
+  .mobile-nav button span {
+    position: absolute; top: 3px; right: 3px; margin: 0; padding: 0 5px;
+  }
+  /* Paste-by-address sat below all 24 radar rows (~4,300px down at
+     320px) — on mobile it goes above the list, under search/sort. */
+  .radar { display: flex; flex-direction: column; }
+  .radar .paste-box {
+    order: 1; margin: 4px 0 14px; padding: 12px 0;
+    border-bottom: 1px dashed var(--line);
+  }
+  .radar .token-list { order: 2; }
+  /* Activity/history rows: side-by-side squeezed the amount into
+     3 lines at every phone width; stack label over amount. */
+  .activity-card .kv, .swaps-card .kv {
+    flex-direction: column; align-items: flex-start; gap: 2px;
+  }
+  .activity-card .kv b, .swaps-card .kv b { text-align: left; }
+  /* Wrap row: input was 91px at 320px and MAX buttons wrapped to
+     66px tall. Input full width, MAX pair side by side below. */
+  .wrap-amount-row { display: grid; grid-template-columns: 1fr 1fr; }
+  .wrap-amount-row input { grid-column: 1 / -1; }
+  .wrap-amount-row .btn { white-space: nowrap; }
+  /* Action buttons share the row evenly instead of ragged
+     content-width rows; the primary CTA gets a full-width line. */
+  .exec-actions .btn { flex: 1 1 200px; text-align: center; }
+}

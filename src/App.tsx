@@ -865,13 +865,13 @@ export default function App() {
           <div>
             <h1>Slipstream</h1>
             <div className="sub">See your slip. Trade the graduation.</div>
-            <div className="sub small">An exchange on GIWA Sepolia, built with the Ammora SDK</div>
+            <div className="sub small brand-sub2">An exchange on GIWA Sepolia, built with the Ammora SDK</div>
           </div>
         </div>
         <div className="head-actions">
           <span className="badge">Chain {CHAIN_ID}</span>
           <span className="badge warn">TESTNET ONLY</span>
-          <span className="badge">SDK {SDK_VERSION}</span>
+          <span className="badge sdk-badge">SDK {SDK_VERSION}</span>
           {wallet ? (
             <span className="badge good" title={wallet}>
               {shortAddr(wallet)}
@@ -1377,7 +1377,7 @@ export default function App() {
                 Balance{wallet ? '' : ' (preview wallet)'}: {fmt(activePortfolio.eth, 18)} ETH · {fmt(activePortfolio.weth, 18)} WETH
               </p>
             )}
-            <div className="amount-row">
+            <div className="amount-row wrap-amount-row">
               <input value={wrapAmount} onChange={(e) => setWrapAmount(e.target.value)} inputMode="decimal" />
               {/* MAX amounts only ever come from the connected wallet's own
                   portfolio — never the read-only builder preview. */}
@@ -1406,7 +1406,7 @@ export default function App() {
             </div>
           </div>
 
-          <div className="card">
+          <div className="card swaps-card">
             <h2>Your swaps</h2>
             {localSwaps.length > 0 && (
               <>
@@ -1496,7 +1496,7 @@ export default function App() {
             ['radar', 'Radar'],
             ['wallet', 'Wallet'],
             ['details', 'Details'],
-            ['learn', 'How it works'],
+            ['learn', 'Learn'],
           ] as [View, string][]
         ).map(([k, label]) => (
           <button key={k} className={view === k ? 'on' : ''} onClick={() => setView(k)}>
