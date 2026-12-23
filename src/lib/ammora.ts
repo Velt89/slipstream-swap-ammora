@@ -287,41 +287,76 @@ async function discoverViaDataApi(maxLaunches: number): Promise<Launch[]> {
  * Fallback discovery: scan LaunchCreated logs from the SDK V4 factory
  * backwards in 10k-block chunks (the GIWA RPC getLogs limit).
  */
+type LaunchLog = { args: Record<string, unknown>; blockNumber: bigint | null }
+
+function fetchLaunchChunk(from: bigint, to: bigint): Promise<LaunchLog[]> {
+  return publicClient.getLogs({
+    address: FACTORY,
+    event: launchCreatedEvent,
+    fromBlock: from,
+    toBlock: to,
+  }) as Promise<unknown> as Promise<LaunchLog[]>
+}
+
 async function discoverViaLogScan(
   maxLaunches: number,
   maxChunks: number,
   head: bigint,
   onProgress?: (scanned: number, found: number) => void,
+  // Newest chunk, prefetched while the Data API attempt was in flight
+  // (null if that prefetch failed — it is simply refetched below).
+  prefetchedNewest?: Promise<LaunchLog[] | null>,
 ): Promise<{ launches: Launch[]; scannedChunks: number; fromBlock: bigint }> {
-  const logs: { args: Record<string, unknown>; blockNumber: bigint | null }[] = []
+  const logs: LaunchLog[] = []
   let chunks = 0
   let fromBlock = head
   const startBlock = BigInt(deployment.startBlock ?? 0n)
-  // Parallel waves of 6 chunks (60k blocks) — sequential chunking was the
-  // main first-load delay on mobile.
+  // Newest chunk first, alone: at current launch rates it holds far more
+  // than maxLaunches (114 in the newest 10k blocks on 2026-12-23), so the
+  // old always-6-chunk wave fetched ~900 logs / 6 requests (1.3–2.9s)
+  // where 1 request (0.3–1.1s) already had enough — and one failed older
+  // chunk killed discovery outright via Promise.all. Only if the newest
+  // chunk is short do we widen to parallel waves of 6 (60k blocks).
   let waveTop = head
+  let waveSize = 1
   while (chunks < maxChunks && waveTop > startBlock && logs.length < maxLaunches) {
     const ranges: { from: bigint; to: bigint }[] = []
     let to = waveTop
-    for (let i = 0; i < 6 && chunks + ranges.length < maxChunks && to > startBlock; i++) {
+    for (let i = 0; i < waveSize && chunks + ranges.length < maxChunks && to > startBlock; i++) {
       const from = to - 9999n > startBlock ? to - 9999n : startBlock
       ranges.push({ from, to })
       if (from === startBlock) break
       to = from - 1n
     }
-    const results = await Promise.all(
-      ranges.map((r) =>
-        publicClient.getLogs({ address: FACTORY, event: launchCreatedEvent, fromBlock: r.from, toBlock: r.to }),
-      ),
+    const results = await Promise.allSettled(
+      ranges.map(async (r, i) => {
+        if (i === 0 && chunks === 0 && prefetchedNewest) {
+          const pre = await prefetchedNewest
+          if (pre) return pre
+        }
+        return fetchLaunchChunk(r.from, r.to)
+      }),
     )
-    for (let i = results.length - 1; i >= 0; i--) {
-      logs.unshift(...(results[i] as unknown as typeof logs))
+    // Newest-first: a failed chunk is only fatal if the newer chunks do
+    // not already hold maxLaunches — otherwise older history is moot and
+    // must not fail (or silently gap) the newest-24 list.
+    let scannedTo = fromBlock
+    for (let i = 0; i < results.length; i++) {
+      const r = results[i]
+      if (r.status === 'rejected') {
+        if (logs.length >= maxLaunches) break
+        throw r.reason
+      }
+      logs.unshift(...r.value)
+      chunks++
+      scannedTo = ranges[i].from
+      if (logs.length >= maxLaunches) break
     }
-    chunks += ranges.length
-    fromBlock = ranges[ranges.length - 1].from
+    fromBlock = scannedTo
     onProgress?.(chunks, logs.length)
     if (fromBlock === startBlock) break
     waveTop = fromBlock - 1n
+    waveSize = 6
   }
   const recent = logs
     .slice(-maxLaunches)
@@ -347,6 +382,18 @@ export async function discoverLaunches(
   // it first serialised a full RPC round trip ahead of discovery.
   const headPromise = publicClient.getBlockNumber()
   headPromise.catch(() => {}) // awaited below; avoid unhandled rejection
+  // Prefetch the log scan's newest chunk during the Data API attempt: the
+  // API has been down since mid-Dec, and its 1.5s abort otherwise sits
+  // serially ahead of the fallback scan. If the API answers, this one
+  // getLogs is discarded; if it does not, the scan starts with its first
+  // (usually only) chunk already in flight or done.
+  const prefetchedNewest: Promise<LaunchLog[] | null> = headPromise
+    .then((head) => {
+      const startBlock = BigInt(deployment.startBlock ?? 0n)
+      const from = head - 9999n > startBlock ? head - 9999n : startBlock
+      return fetchLaunchChunk(from, head)
+    })
+    .catch(() => null)
   try {
     onProgress?.(0, 0)
     const launches = await discoverViaDataApi(maxLaunches)
@@ -365,6 +412,7 @@ export async function discoverLaunches(
       maxChunks,
       head,
       onProgress,
+      prefetchedNewest,
     )
     return {
       launches,
