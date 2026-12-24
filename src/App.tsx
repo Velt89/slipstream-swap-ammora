@@ -182,8 +182,12 @@ export default function App() {
   const inSymbol = side === 'buy' ? effectivePayAsset : (selected?.symbol ?? 'TOKEN')
   const outSymbol = side === 'buy' ? (selected?.symbol ?? 'TOKEN') : effectivePayAsset
   const slippageBps = useMemo(() => {
-    const n = Number(slippage)
-    return isFinite(n) && n >= 0 && n <= 20 ? Math.round(n * 100) : 100
+    // Number('') is 0, so an emptied field must be excluded explicitly —
+    // otherwise clearing the box to retype silently set 0% tolerance
+    // (min-out = full quote) instead of the documented 1% fallback.
+    const t = slippage.trim()
+    const n = Number(t)
+    return t !== '' && isFinite(n) && n >= 0 && n <= 20 ? Math.round(n * 100) : 100
   }, [slippage])
   const slippageValid = slippage.trim() !== '' && isFinite(Number(slippage)) && Number(slippage) >= 0 && Number(slippage) <= 20
   // Label the tolerance actually used (bps), not the raw typed text: an
@@ -193,8 +197,30 @@ export default function App() {
   // and amount. Editing the amount or flipping side must not leave the old
   // quote displayed (with new symbols) or sendable at the old amount.
   const parsedAmountIn = useMemo(() => {
-    try { return parseUnits(amount || '0', inDecimals) } catch { return null }
+    try { return parseUnits(amount.trim() || '0', inDecimals) } catch { return null }
   }, [amount, inDecimals])
+  // Why the amount cannot be quoted, in plain words. Without this a
+  // negative, zero or sub-unit amount silently cleared the quote and
+  // the box just said "Enter an amount", and excess precision was
+  // truncated by parseUnits so the quote quietly covered less than typed.
+  const amountError = useMemo(() => {
+    if (!selected || !trading) return ''
+    const t = amount.trim()
+    if (t === '') return ''
+    let v: bigint
+    try {
+      v = parseUnits(t, inDecimals)
+    } catch {
+      return 'Enter a plain decimal amount — digits and one dot, no commas or exponent.'
+    }
+    if (v < 0n) return 'Amount must be above zero.'
+    const frac = t.split('.')[1] ?? ''
+    if (frac.length > inDecimals && /[1-9]/.test(frac.slice(inDecimals))) {
+      return `Too precise for ${inSymbol} (${inDecimals} decimals) — the extra digits would be truncated, so no quote is shown.`
+    }
+    if (v === 0n) return 'Amount must be above zero.'
+    return ''
+  }, [amount, inDecimals, inSymbol, selected, trading])
   // parseUnits accepts negatives and truncates sub-wei dust to 0, so
   // validity is "parses AND above zero", not just "parses".
   const parsedWrapAmount = useMemo(() => {
@@ -205,6 +231,7 @@ export default function App() {
   }, [wrapAmount])
   const activeQuote =
     quoteState &&
+    !amountError &&
     selected &&
     quoteState.curve.toLowerCase() === selected.curve.toLowerCase() &&
     quoteState.side === side &&
@@ -482,9 +509,18 @@ export default function App() {
   // Debounced live quote via the SDK curve client.
   const fetchQuote = useCallback(async () => {
     if (!selected || !trading) { quoteSeq.current++; return }
+    if (amountError) {
+      // The amountError text itself is shown in the quote box; do not
+      // also raise a generic quote error or keep a stale quote alive.
+      quoteSeq.current++
+      setQuoteErr('')
+      setQuoteState(null)
+      setQuoting(false)
+      return
+    }
     let amountIn: bigint
     try {
-      amountIn = parseUnits(amount || '0', inDecimals)
+      amountIn = parseUnits(amount.trim() || '0', inDecimals)
     } catch {
       quoteSeq.current++
       setQuoteErr('Enter a valid amount.')
@@ -522,12 +558,25 @@ export default function App() {
     } finally {
       if (seq === quoteSeq.current) setQuoting(false)
     }
-  }, [selected, trading, amount, inDecimals, side])
+  }, [selected, trading, amount, amountError, inDecimals, side])
 
   useEffect(() => {
     const t = setTimeout(() => void fetchQuote(), 500)
     return () => clearTimeout(t)
   }, [fetchQuote])
+
+  // A displayed quote must not age forever: without this the receive /
+  // min-out / slip numbers could be minutes old while still looking
+  // live and sendable (execution re-plans, but the decision to click
+  // was made on the stale display). Re-quote every 15s while the tab
+  // is visible and no execution is in flight.
+  useEffect(() => {
+    if (!trading || !['idle', 'done', 'error'].includes(execStep)) return
+    const t = setInterval(() => {
+      if (document.visibilityState === 'visible') void fetchQuote()
+    }, 15_000)
+    return () => clearInterval(t)
+  }, [fetchQuote, trading, execStep])
 
   async function onConnect() {
     try {
@@ -627,6 +676,15 @@ export default function App() {
     const { fill, amountIn } = activeQuote
     if (fill.kind === 'terminal-dust' || fill.kind === 'partial') {
       showToast('This quote cannot be sent safely — see the fill explanation under the quote.')
+      return
+    }
+    // Dust-size quotes can floor min-out to exactly 0 (verified live:
+    // sell 100 raw units → 1 wei out, SDK plan minimumAmountOut 0 at
+    // 1% slippage, fill "full"). Sending that has no floor at all —
+    // the swap could succeed receiving zero. Block until size or
+    // slippage gives a non-zero minimum.
+    if (activeQuote.quote.amountOut === 0n || minOut === 0n) {
+      showToast('Minimum received rounds to zero at this size — increase the amount or lower slippage before sending.')
       return
     }
     setExecLog([])
@@ -818,7 +876,12 @@ export default function App() {
   }
 
   const busy = !['idle', 'done', 'error'].includes(execStep)
-  const fillBlocked = activeQuote && (activeQuote.fill.kind === 'terminal-dust' || activeQuote.fill.kind === 'partial')
+  const fillBlocked =
+    activeQuote &&
+    (activeQuote.fill.kind === 'terminal-dust' ||
+      activeQuote.fill.kind === 'partial' ||
+      activeQuote.quote.amountOut === 0n ||
+      minOut === 0n)
 
   // Slip visualizer math (estimates from SDK quotes; quote numbers authoritative).
   const slip = useMemo(() => {
@@ -1048,7 +1111,7 @@ export default function App() {
 
                 {wallet && activeBalances && side === 'buy' && effectivePayAsset === 'WETH' && (() => {
                   let need = 0n
-                  try { need = parseUnits(amount || '0', 18) } catch { need = 0n }
+                  try { need = parseUnits(amount.trim() || '0', 18) } catch { need = 0n }
                   if (need <= activeBalances.weth) return null
                   const short = need - activeBalances.weth
                   return (
@@ -1085,6 +1148,7 @@ export default function App() {
 
                 <div className="quote-box">
                   {quoting && <p className="small">Quoting live via SDK curve client…</p>}
+                  {amountError && trading && <div className="alert bad">{amountError}</div>}
                   {quoteErr && <div className="alert bad">{quoteErr}</div>}
                   {activeQuote && trading && (
                     <>
@@ -1114,10 +1178,23 @@ export default function App() {
                           so this buy would receive zero. Wait for migration to the graduated pool.
                         </div>
                       )}
+                      {activeQuote.quote.amountOut > 0n && minOut === 0n && (
+                        <div className="alert bad" style={{ marginTop: 10 }}>
+                          <b>Minimum received rounds to zero — not sent.</b> At this size and {slippagePctLabel}%
+                          slippage the on-chain floor would be 0 {outSymbol}, so the swap could succeed receiving
+                          nothing. Increase the amount or lower slippage until the minimum is above zero.
+                        </div>
+                      )}
+                      {activeQuote.quote.amountOut === 0n && activeQuote.fill.kind !== 'terminal-dust' && (
+                        <div className="alert bad" style={{ marginTop: 10 }}>
+                          <b>Quote receives zero — not sent.</b> Increase the amount.
+                        </div>
+                      )}
+                      <p className="small">Quote auto-refreshes every 15s; the fresh re-plan before signing is authoritative.</p>
                     </>
                   )}
-                  {trading && quoteState && !activeQuote && !quoteErr && <p className="small">Amount or side changed — re-quoting before this can be sent…</p>}
-                  {trading && !quoteState && !quoting && !quoteErr && <p className="small">Enter an amount for a live quote.</p>}
+                  {trading && quoteState && !activeQuote && !quoteErr && !amountError && <p className="small">Amount or side changed — re-quoting before this can be sent…</p>}
+                  {trading && !quoteState && !quoting && !quoteErr && !amountError && <p className="small">Enter an amount for a live quote.</p>}
                 </div>
 
                 <div className="exec-actions">
