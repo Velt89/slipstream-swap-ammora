@@ -489,8 +489,15 @@ export function explorerTx(hash: string): string {
 export interface Holding {
   launch: Launch
   balance: bigint
-  /** WETH received if the whole balance were sold now (SDK quote), null if unreadable. */
+  /** WETH received if the whole balance were sold now (SDK quote), null if unreadable.
+   *  On a partial sell this is only the value of the consumed portion —
+   *  see sellAmountLeft. */
   sellValueWeth: bigint | null
+  /** Balance the curve cannot absorb at the current reserve (quote
+   *  amountLeft > 0): that remainder has no curve sell value right now
+   *  and a whole-balance sell is blocked as "partial" in the trade path.
+   *  Null when there is no live sell quote. */
+  sellAmountLeft: bigint | null
 }
 
 export interface Portfolio {
@@ -531,15 +538,18 @@ export async function readPortfolio(owner: Address, launches: Launch[]): Promise
   const holdings: Holding[] = await Promise.all(
     held.map(async (h) => {
       let sellValueWeth: bigint | null = null
+      let sellAmountLeft: bigint | null = null
       if (h.launch.statusCode === 1) {
         try {
           const q = await curveClient(h.launch.curve).quoteExactInput(h.balance, true)
           sellValueWeth = q.amountOut
+          sellAmountLeft = q.amountLeft
         } catch {
           sellValueWeth = null
+          sellAmountLeft = null
         }
       }
-      return { ...h, sellValueWeth }
+      return { ...h, sellValueWeth, sellAmountLeft }
     }),
   )
   holdings.sort((a, b) => {
@@ -645,7 +655,10 @@ export async function readSwapHistory(
     if (lowest === floor) break
     waveTop = lowest - 1n
   }
-  items.sort((a, b) => Number(b.blockNumber - a.blockNumber))
+  items.sort(
+    (a, b) =>
+      Number(b.blockNumber - a.blockNumber) || (b.logIndex ?? 0) - (a.logIndex ?? 0),
+  )
   return { items, scannedToBlock: floor, failedChunks, totalChunks }
 }
 

@@ -374,22 +374,9 @@ export default function App() {
     setHistoryFloor(0n)
     setHistoryFailedChunks(0)
     setHistoryFor(address)
-    try {
-      // Balances/holdings first (fast multicall) — history scan is slow and
-      // must never block the portfolio from showing.
-      const pf = await readPortfolio(address, launches)
-      if (pfSeq.current !== seq) return
-      setPortfolio(pf)
-      setPfState('live')
-      setPfNote('')
-    } catch (e) {
-      if (pfSeq.current !== seq) return
-      setPortfolio(null)
-      setPfState('error')
-      setPfNote(friendlyError(e))
-      setHistoryState('idle')
-      return
-    }
+    // History scan starts independently: a failed balance read must not
+    // also blank the swap history (it used to return early, leaving the
+    // history section empty with no loading/error/empty state at all).
     readSwapHistory(address, launches)
       .then((hist) => {
         if (pfSeq.current !== seq) return
@@ -402,6 +389,20 @@ export default function App() {
         // A failed scan is unknown history, not "no swaps found".
         if (pfSeq.current === seq) setHistoryState('error')
       })
+    try {
+      // Balances/holdings (fast multicall) — the slow history scan above
+      // must never block the portfolio from showing.
+      const pf = await readPortfolio(address, launches)
+      if (pfSeq.current !== seq) return
+      setPortfolio(pf)
+      setPfState('live')
+      setPfNote('')
+    } catch (e) {
+      if (pfSeq.current !== seq) return
+      setPortfolio(null)
+      setPfState('error')
+      setPfNote(friendlyError(e))
+    }
   }, [portfolioAddress, launches])
 
   useEffect(() => {
@@ -591,6 +592,31 @@ export default function App() {
       showToast(friendlyError(e))
     }
   }
+
+  // Follow account switches/disconnects in the wallet itself: without
+  // this the app kept showing (and sending from) the previously
+  // connected account after the user switched in MetaMask — portfolio,
+  // history and MAX amounts all belonged to the old address.
+  useEffect(() => {
+    const eth = window.ethereum
+    if (!eth?.on) return
+    const handler = (...args: unknown[]) => {
+      const accounts = args[0] as string[] | undefined
+      const next = accounts?.[0]
+      setWallet((prev) => {
+        // Only follow switches after an explicit connect — an unlock
+        // event must not silently connect the app.
+        if (!prev) return prev
+        const nextAddr = next && isAddress(next) ? (next as Address) : ''
+        if (prev.toLowerCase() === nextAddr.toLowerCase()) return prev
+        if (nextAddr) showToast(`Wallet account switched to ${shortAddr(nextAddr)}`)
+        else if (prev) showToast('Wallet disconnected.')
+        return nextAddr
+      })
+    }
+    eth.on('accountsChanged', handler)
+    return () => eth.removeListener?.('accountsChanged', handler)
+  }, [])
 
   async function onPasteCurve() {
     setPasteErr('')
@@ -1405,13 +1431,17 @@ export default function App() {
                 <div className="kv"><span>Holdings value (sell-quote est.)</span><b>{fmt(activePortfolio.holdingsValueWeth, 18)} WETH</b></div>
                 <div className="kv"><span>Total (ETH + WETH + holdings)</span><b>{fmt(activePortfolio.eth + activePortfolio.weth + activePortfolio.holdingsValueWeth, 18)} ETH-equiv.</b></div>
                 {(activePortfolio.unreadableBalances > 0 ||
-                  activePortfolio.holdings.some((h) => h.sellValueWeth === null)) && (
+                  activePortfolio.holdings.some((h) => h.sellValueWeth === null) ||
+                  activePortfolio.holdings.some((h) => (h.sellAmountLeft ?? 0n) > 0n)) && (
                   <p className="small">
                     Holdings value excludes{' '}
                     {activePortfolio.holdings.filter((h) => h.sellValueWeth === null).length} holding(s) without a
                     live curve sell quote
                     {activePortfolio.unreadableBalances > 0
                       ? ` and ${activePortfolio.unreadableBalances} token balance(s) that could not be read`
+                      : ''}
+                    {activePortfolio.holdings.some((h) => (h.sellAmountLeft ?? 0n) > 0n)
+                      ? `; ${activePortfolio.holdings.filter((h) => (h.sellAmountLeft ?? 0n) > 0n).length} holding(s) can only partly sell into the current reserve, so only the sellable portion is valued`
                       : ''}
                     {' '}— the total may be understated.
                   </p>
@@ -1430,7 +1460,7 @@ export default function App() {
                       <span className="token-meta small">
                         {fmt(h.balance, h.launch.decimals)} {h.launch.symbol}
                         {h.sellValueWeth !== null
-                          ? ` · sell value ≈ ${fmt(h.sellValueWeth, 18)} WETH`
+                          ? ` · sell value ≈ ${fmt(h.sellValueWeth, 18)} WETH${(h.sellAmountLeft ?? 0n) > 0n ? ` (only ${fmt(h.balance - (h.sellAmountLeft ?? 0n), h.launch.decimals)} of ${fmt(h.balance, h.launch.decimals)} ${h.launch.symbol} can sell into the current reserve — sell smaller, the rest has no curve value yet)` : ''}`
                           : h.launch.statusCode !== 1
                             ? ` · curve ${statusLabel(h.launch.statusCode).toLowerCase()} — no curve sell quote`
                             : ' · sell value unreadable'}
