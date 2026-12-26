@@ -140,6 +140,10 @@ export default function App() {
     owner: Address; tokenAddress: Address; eth: bigint; weth: bigint; token: bigint
   } | null>(null)
   const balSeq = useRef(0)
+  // Current wallet for async completions (a wrap finishing after an
+  // account switch must not reload the old account's portfolio).
+  const walletRef = useRef<Address | ''>('')
+  walletRef.current = wallet
 
   const [side, setSide] = useState<Side>('buy')
   const [payAsset, setPayAsset] = useState<PayAsset>('ETH')
@@ -222,13 +226,29 @@ export default function App() {
     return ''
   }, [amount, inDecimals, inSymbol, selected, trading])
   // parseUnits accepts negatives and truncates sub-wei dust to 0, so
-  // validity is "parses AND above zero", not just "parses".
-  const parsedWrapAmount = useMemo(() => {
+  // validity is "parses AND above zero", not just "parses". It also
+  // rejects surrounding whitespace (a pasted amount failed silently)
+  // and truncates excess precision, so "1.0000000000000000001" would
+  // quietly wrap exactly 1 — trim, and name the problem instead.
+  const wrapParsed = useMemo((): { value: bigint | null; error: string } => {
+    const t = wrapAmount.trim()
+    if (t === '') return { value: null, error: '' }
+    let v: bigint
     try {
-      const v = parseUnits(wrapAmount || '0', 18)
-      return v > 0n ? v : null
-    } catch { return null }
+      v = parseUnits(t, 18)
+    } catch {
+      return { value: null, error: 'Enter a plain decimal amount — digits and one dot, no commas or exponent.' }
+    }
+    if (v < 0n) return { value: null, error: 'Enter an amount above zero.' }
+    const frac = t.split('.')[1] ?? ''
+    if (frac.length > 18 && /[1-9]/.test(frac.slice(18))) {
+      return { value: null, error: 'Too precise for ETH/WETH (18 decimals) — the extra digits would be truncated, so nothing is wrapped.' }
+    }
+    if (v === 0n) return { value: null, error: 'Enter an amount above zero (up to 18 decimal places).' }
+    return { value: v, error: '' }
   }, [wrapAmount])
+  const parsedWrapAmount = wrapParsed.value
+  const wrapAmountError = wrapParsed.error
   const activeQuote =
     quoteState &&
     !amountError &&
@@ -364,6 +384,15 @@ export default function App() {
       : null
   const activeHistory =
     portfolioAddress && historyFor.toLowerCase() === portfolioAddress.toLowerCase() ? history : []
+  // Wrap card balances/MAX: prefer the 15s-refreshed trade balances
+  // (owner-gated, and updated by doWrap's sync poll) over the portfolio
+  // snapshot, which only reloads on entering the Wallet tab — sitting
+  // on the tab, MAX used to stay frozen at the entry-time balance, and
+  // right after a wrap it offered the pre-wrap amount while the
+  // portfolio reload was still in flight.
+  const wrapBalances = wallet ? (activeBalances ?? activePortfolio) : activePortfolio
+  const wrapMaxReady =
+    !!wallet && !!wrapBalances && !wrapBusy && (!!activeBalances || pfState !== 'loading')
   const loadPortfolio = useCallback(async () => {
     if (!portfolioAddress || launches.length === 0) return
     const seq = ++pfSeq.current
@@ -488,7 +517,7 @@ export default function App() {
   }, [selectedCurve])
 
   const refreshBalances = useCallback(async () => {
-    if (!wallet || !selected) return
+    if (!wallet || !selected || wrapBusy) return
     const seq = ++balSeq.current
     const owner = wallet
     const tokenAddress = selected.token
@@ -499,7 +528,7 @@ export default function App() {
     } catch {
       /* balances are display-only; the 15s interval retries */
     }
-  }, [wallet, selected])
+  }, [wallet, selected, wrapBusy])
 
   useEffect(() => {
     void refreshBalances()
@@ -641,6 +670,21 @@ export default function App() {
     } else {
       setAmount(formatUnits(activeBalances.weth, 18))
     }
+  }
+
+  function onWrapMaxEth() {
+    if (!wrapBalances) return
+    const usable = wrapBalances.eth > MAX_ETH_GAS_RESERVE ? wrapBalances.eth - MAX_ETH_GAS_RESERVE : 0n
+    setWrapAmount(formatUnits(usable, 18))
+    if (usable === 0n) {
+      showToast('Your ETH is at or below the 0.001 ETH gas reserve MAX keeps back — enter a smaller amount manually if you still want to wrap.')
+    }
+  }
+
+  function onWrapMaxWeth() {
+    if (!wrapBalances) return
+    setWrapAmount(formatUnits(wrapBalances.weth, 18))
+    if (wrapBalances.weth === 0n) showToast('No WETH to unwrap.')
   }
 
   /** Build a fresh execution plan (native router or WETH-direct). */
@@ -803,6 +847,7 @@ export default function App() {
 
   async function doWrap(kind: 'wrap' | 'unwrap', amountWei: bigint) {
     if (!wallet || wrapBusy) return
+    const owner = wallet
     // parseUnits accepts negatives and truncates sub-wei dust to 0:
     // never let those (or a plain 0) fail silently with no feedback.
     if (amountWei <= 0n) {
@@ -818,9 +863,12 @@ export default function App() {
       // that already showed the new balance, the poll waited the full
       // ~30s and still claimed "synced" without ever seeing a move.
       const tokenForRead = selected?.token ?? WETH
-      const before = await readBalances(wallet, tokenForRead).catch(() => null)
+      const before = await readBalances(owner, tokenForRead).catch(() => null)
       if (before) {
-        setBalances({ owner: wallet, tokenAddress: tokenForRead, ...before })
+        // Invalidate any in-flight interval refresh: its older read
+        // must not land after this and revert the displayed balance.
+        balSeq.current++
+        setBalances({ owner, tokenAddress: tokenForRead, ...before })
         if (kind === 'wrap' && amountWei >= before.eth) {
           showToast(
             amountWei > before.eth
@@ -842,19 +890,29 @@ export default function App() {
         ? kind === 'wrap' ? before.weth + amountWei : before.weth - amountWei
         : null
       const tx = kind === 'wrap' ? planWrap(amountWei) : planUnwrap(amountWei)
-      const hash = await simulateAndSend(wallet, tx)
+      const hash = await simulateAndSend(owner, tx)
       showToast(`${kind === 'wrap' ? 'Wrapping' : 'Unwrapping'} ${fmt(amountWei, 18)} ${kind === 'wrap' ? 'ETH \u2192 WETH' : 'WETH \u2192 ETH'}\u2026`)
       await waitForSuccess(hash)
       // RPC nodes can lag a block or two behind the receipt \u2014 poll until
-      // the WETH balance reaches the exact expected target.
+      // the WETH balance reaches the expected target.
+      // Reached-or-passed, not exact equality: a concurrent WETH move
+      // (another wrap, an incoming transfer) overshoots the target and
+      // exact equality would poll the full window then claim "still
+      // syncing" over a balance that is already past the target. With
+      // no pre-send read there is no target to prove sync against, so
+      // a lagging first read must not be reported as synced either.
       let synced = false
-      for (let i = 0; i < 10 && !synced; i++) {
-        const fresh = await readBalances(wallet, tokenForRead).catch(() => null)
+      const attempts = targetWeth === null ? 3 : 10
+      for (let i = 0; i < attempts && !synced; i++) {
+        const fresh = await readBalances(owner, tokenForRead).catch(() => null)
         if (fresh) {
-          setBalances({ owner: wallet, tokenAddress: tokenForRead, ...fresh })
-          synced = targetWeth === null || fresh.weth === targetWeth
+          balSeq.current++
+          setBalances({ owner, tokenAddress: tokenForRead, ...fresh })
+          synced =
+            targetWeth !== null &&
+            (kind === 'wrap' ? fresh.weth >= targetWeth : fresh.weth <= targetWeth)
         }
-        if (!synced) await new Promise((r) => setTimeout(r, 2000))
+        if (!synced && i < attempts - 1) await new Promise((r) => setTimeout(r, 2000))
       }
       showToast(
         synced
@@ -862,8 +920,13 @@ export default function App() {
           : `${kind === 'wrap' ? 'Wrapped' : 'Unwrapped'} ${fmt(amountWei, 18)} \u2014 confirmed on-chain; balance still syncing, refresh in a moment.`,
       )
       // Only reload the portfolio (incl. the slow history scan) when it
-      // is on screen; entering the Wallet tab reloads it anyway.
-      if (view === 'wallet') void loadPortfolio()
+      // is on screen; entering the Wallet tab reloads it anyway. Skip
+      // if the account switched mid-wrap: this closure's loadPortfolio
+      // still targets the old owner and would strand the new account's
+      // tab with no portfolio until the next tab entry.
+      if (view === 'wallet' && walletRef.current.toLowerCase() === owner.toLowerCase()) {
+        void loadPortfolio()
+      }
     } catch (e) {
       showToast(friendlyError(e))
     } finally {
@@ -1479,27 +1542,25 @@ export default function App() {
               Curves trade WETH. If you only hold ETH, wrap it 1:1 here (canonical WETH contract, you sign,
               simulated first). Sell proceeds arrive as WETH — unwrap back to ETH any time.
             </p>
-            {activePortfolio && (
+            {wrapBalances && (
               <p className="small">
-                Balance{wallet ? '' : ' (preview wallet)'}: {fmt(activePortfolio.eth, 18)} ETH · {fmt(activePortfolio.weth, 18)} WETH
+                Balance{wallet ? '' : ' (preview wallet)'}: {fmt(wrapBalances.eth, 18)} ETH · {fmt(wrapBalances.weth, 18)} WETH
               </p>
             )}
             <div className="amount-row wrap-amount-row">
               <input value={wrapAmount} onChange={(e) => setWrapAmount(e.target.value)} inputMode="decimal" />
               {/* MAX amounts only ever come from the connected wallet's own
-                  portfolio — never the read-only builder preview. */}
-              <button className="btn secondary" disabled={!wallet || !activePortfolio} title="All ETH except a gas reserve"
-                onClick={() => activePortfolio && setWrapAmount(formatUnits(activePortfolio.eth > MAX_ETH_GAS_RESERVE ? activePortfolio.eth - MAX_ETH_GAS_RESERVE : 0n, 18))}>
+                  balances — never the read-only builder preview. */}
+              <button className="btn secondary" disabled={!wrapMaxReady} title="All ETH except a gas reserve"
+                onClick={onWrapMaxEth}>
                 MAX ETH
               </button>
-              <button className="btn secondary" disabled={!wallet || !activePortfolio} title="All WETH"
-                onClick={() => activePortfolio && setWrapAmount(formatUnits(activePortfolio.weth, 18))}>
+              <button className="btn secondary" disabled={!wrapMaxReady} title="All WETH"
+                onClick={onWrapMaxWeth}>
                 MAX WETH
               </button>
             </div>
-            {wrapAmount.trim() !== '' && parsedWrapAmount === null && (
-              <p className="small">Enter an amount above zero (up to 18 decimal places).</p>
-            )}
+            {wrapAmountError && <p className="small">{wrapAmountError}</p>}
             <div className="exec-actions">
               <button className="btn" disabled={!wallet || wrapBusy || parsedWrapAmount === null}
                 onClick={() => { if (parsedWrapAmount !== null) void doWrap('wrap', parsedWrapAmount) }}>
