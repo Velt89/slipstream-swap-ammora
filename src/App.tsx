@@ -160,11 +160,16 @@ export default function App() {
   const [execLog, setExecLog] = useState<string[]>([])
   const [execResult, setExecResult] = useState<ExecResult | null>(null)
   const [toast, setToast] = useState('')
+  const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const [watchBusy, setWatchBusy] = useState('')
   const quoteSeq = useRef(0)
 
-  const showToast = (m: string) => {
+  // Clear the previous timer: a stale timer used to cut a newer toast
+  // short. Messages carrying a link to copy by hand stay up longer.
+  const showToast = (m: string, ms = 6000) => {
     setToast(m)
-    setTimeout(() => setToast(''), 6000)
+    if (toastTimer.current) clearTimeout(toastTimer.current)
+    toastTimer.current = setTimeout(() => setToast(''), ms)
   }
   const log = (m: string) => setExecLog((prev) => [...prev, m])
 
@@ -172,6 +177,11 @@ export default function App() {
     () => launches.find((l) => l.curve.toLowerCase() === selectedCurve.toLowerCase()),
     [launches, selectedCurve],
   )
+  // Current selection for load(): a Refresh (or the post-swap reload)
+  // must not jump to a different curve just because the ranking moved
+  // or re-reading the selected curve hit a transient RPC failure.
+  const selectedLaunchRef = useRef<Launch | undefined>(undefined)
+  selectedLaunchRef.current = selected
   const trading = selected?.statusCode === 1
   const activeBalances =
     balances && wallet && selected &&
@@ -313,6 +323,10 @@ export default function App() {
       setLoadNote(sourceNote)
       setActivityNonce((n) => n + 1)
       const deep = new URLSearchParams(window.location.search).get('curve')
+      const keep = selectedLaunchRef.current
+      if (deep && !isAddress(deep)) {
+        showToast('That curve link is not a valid address — showing the radar instead.')
+      }
       if (deep && isAddress(deep)) {
         const hit = found.find((l) => l.curve.toLowerCase() === deep.toLowerCase())
         if (hit) {
@@ -321,11 +335,42 @@ export default function App() {
         }
         try {
           const extra = await loadCurveByAddress(deep)
-          setLaunches((prev) => [extra, ...prev])
+          setLaunches((prev) => [extra, ...prev.filter((l) => l.curve.toLowerCase() !== extra.curve.toLowerCase())])
           setSelectedCurve(extra.curve)
           return
         } catch {
+          // A transient RPC failure re-reading the curve you are already
+          // on must not throw you to a different curve on Refresh: keep
+          // the last known launch (quotes still re-read live). Only a
+          // first-load deep link we have never read falls to the radar.
+          if (keep && keep.curve.toLowerCase() === deep.toLowerCase()) {
+            setLaunches((prev) => [keep, ...prev.filter((l) => l.curve.toLowerCase() !== keep.curve.toLowerCase())])
+            setSelectedCurve(keep.curve)
+            showToast('Refresh could not re-read this curve — keeping the last known data; quotes still re-read live.')
+            return
+          }
           showToast('Deep-link curve could not be read as an Ammora V4 curve — showing the radar instead.')
+        }
+      }
+      // No (usable) deep link: preserve the current selection across a
+      // Refresh / post-swap reload instead of jumping to whatever now
+      // ranks closest to graduation.
+      if (keep) {
+        const hit = found.find((l) => l.curve.toLowerCase() === keep.curve.toLowerCase())
+        if (hit) {
+          setSelectedCurve(hit.curve)
+          return
+        }
+        try {
+          const extra = await loadCurveByAddress(keep.curve)
+          setLaunches((prev) => [extra, ...prev.filter((l) => l.curve.toLowerCase() !== extra.curve.toLowerCase())])
+          setSelectedCurve(extra.curve)
+          return
+        } catch {
+          setLaunches((prev) => [keep, ...prev.filter((l) => l.curve.toLowerCase() !== keep.curve.toLowerCase())])
+          setSelectedCurve(keep.curve)
+          showToast('Refresh could not re-read this curve — keeping the last known data; quotes still re-read live.')
+          return
         }
       }
       // Default: the trading curve closest to graduation (the radar's point).
@@ -464,6 +509,25 @@ export default function App() {
       try { localStorage.setItem('slipstream-watchlist', JSON.stringify(next)) } catch { /* display only */ }
       return next
     })
+  }
+
+  // Watched curves that aged out of the newest-24 discovery list are
+  // still openable from the watchlist itself — the stored address is
+  // enough; making the user paste it back in was a dead end.
+  const missingWatched = watchlist.filter(
+    (c) => !launches.some((l) => l.curve.toLowerCase() === c),
+  )
+  const openWatched = async (curve: string) => {
+    setWatchBusy(curve)
+    try {
+      const extra = await loadCurveByAddress(curve)
+      setLaunches((prev) => [extra, ...prev.filter((l) => l.curve.toLowerCase() !== extra.curve.toLowerCase())])
+      selectCurve(extra.curve)
+    } catch (e) {
+      showToast(`Watched curve ${shortAddr(curve)} could not be read right now: ${friendlyError(e)}`, 12000)
+    } finally {
+      setWatchBusy('')
+    }
   }
 
   // Native route resolution per selected curve (read on-chain, never assumed).
@@ -1127,11 +1191,24 @@ export default function App() {
                 {watchOnly && !search.trim()
                   ? watchlist.length === 0
                     ? 'No watched curves yet — open a curve and tap ☆ Watch.'
-                    : `None of your ${watchlist.length} watched curve${watchlist.length === 1 ? ' is' : 's are'} in the latest discovery list (newest launches only). Paste its address below to open it, or turn the watchlist filter off.`
+                    : `None of your ${watchlist.length} watched curve${watchlist.length === 1 ? ' is' : 's are'} in the latest discovery list (newest launches only). Open one below, or turn the watchlist filter off.`
                   : 'No launches match your search.'}
               </p>
             )}
           </div>
+          {watchOnly && !search.trim() && missingWatched.length > 0 && (
+            <div className="paste-box">
+              <label>Watched, outside latest discovery</label>
+              {missingWatched.map((c) => (
+                <div key={c} className="kv">
+                  <span className="mono">{shortAddr(c)}</span>
+                  <button className="btn secondary small-btn" disabled={watchBusy === c} onClick={() => void openWatched(c)}>
+                    {watchBusy === c ? 'Reading…' : 'Open'}
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
           <div className="paste-box">
             <label>Trade a curve by address</label>
             <div className="paste-row">
@@ -1159,10 +1236,10 @@ export default function App() {
                   </button>
                   <button className="btn secondary small-btn" onClick={() => {
                     const link = `${window.location.origin}${window.location.pathname}?curve=${selected.curve}`
-                    if (!navigator.clipboard) { showToast(`Copy unavailable — curve link: ${link}`); return }
+                    if (!navigator.clipboard) { showToast(`Copy unavailable — curve link: ${link}`, 20000); return }
                     void navigator.clipboard.writeText(link)
                       .then(() => showToast('Curve link copied — share it anywhere.'))
-                      .catch(() => showToast(`Copy failed — curve link: ${link}`))
+                      .catch(() => showToast(`Copy failed — curve link: ${link}`, 20000))
                   }}>
                     Copy link
                   </button>
@@ -1449,8 +1526,11 @@ export default function App() {
                     </span>
                     <b>
                       {a.side === 'buy'
-                        ? `${fmt(a.amountIn, 18)} WETH → ${fmt(a.amountOut, selected.decimals)} ${selected.symbol}`
-                        : `${fmt(a.amountIn, selected.decimals)} ${selected.symbol} → ${fmt(a.amountOut, 18)} WETH`}
+                        ? `${fmt(a.amountIn - a.amountLeft, 18)} WETH → ${fmt(a.amountOut, selected.decimals)} ${selected.symbol}`
+                        : `${fmt(a.amountIn - a.amountLeft, selected.decimals)} ${selected.symbol} → ${fmt(a.amountOut, 18)} WETH`}
+                      {a.amountLeft > 0n && (
+                        <span className="small"> ({fmt(a.amountLeft, a.side === 'buy' ? 18 : selected.decimals)} {a.side === 'buy' ? 'WETH' : selected.symbol} returned unfilled)</span>
+                      )}
                       {' '}<a href={explorerTx(a.hash)} target="_blank" rel="noreferrer">↗</a>
                     </b>
                   </div>
@@ -1615,8 +1695,11 @@ export default function App() {
                 </span>
                 <b>
                   {h.side === 'buy'
-                    ? `${fmt(h.amountIn, 18)} WETH → ${fmt(h.amountOut, h.launch.decimals)} ${h.launch.symbol}`
-                    : `${fmt(h.amountIn, h.launch.decimals)} ${h.launch.symbol} → ${fmt(h.amountOut, 18)} WETH`}
+                    ? `${fmt(h.amountIn - h.amountLeft, 18)} WETH → ${fmt(h.amountOut, h.launch.decimals)} ${h.launch.symbol}`
+                    : `${fmt(h.amountIn - h.amountLeft, h.launch.decimals)} ${h.launch.symbol} → ${fmt(h.amountOut, 18)} WETH`}
+                  {h.amountLeft > 0n && (
+                    <span className="small"> ({fmt(h.amountLeft, h.side === 'buy' ? 18 : h.launch.decimals)} {h.side === 'buy' ? 'WETH' : h.launch.symbol} returned unfilled)</span>
+                  )}
                   {' '}<a href={explorerTx(h.hash)} target="_blank" rel="noreferrer">↗</a>
                 </b>
               </div>

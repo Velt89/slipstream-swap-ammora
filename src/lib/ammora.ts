@@ -697,6 +697,9 @@ export interface CurveActivityItem {
   side: 'buy' | 'sell'
   amountIn: bigint
   amountOut: bigint
+  /** Unfilled remainder returned to the trader on a partial fill:
+   *  consumed input is amountIn - amountLeft, not amountIn. */
+  amountLeft: bigint
 }
 
 /** Recent swaps by anyone on one curve (Swap events, ~100k blocks back).
@@ -728,7 +731,7 @@ export async function readCurveActivity(
     if (logs === null) { failedChunks++; continue }
     for (const log of logs) {
       if (!log.transactionHash) continue
-      const a = log.args as { trader: Address; baseForQuote: boolean; amountIn: bigint; amountOut: bigint }
+      const a = log.args as { trader: Address; baseForQuote: boolean; amountIn: bigint; amountOut: bigint; amountLeft: bigint }
       items.push({
         hash: log.transactionHash,
         logIndex: log.logIndex ?? null,
@@ -737,6 +740,7 @@ export async function readCurveActivity(
         side: a.baseForQuote ? 'sell' : 'buy',
         amountIn: a.amountIn,
         amountOut: a.amountOut,
+        amountLeft: a.amountLeft ?? 0n,
       })
     }
   }

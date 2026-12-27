@@ -134,7 +134,7 @@ label { font-size: 13px; color: var(--muted); display: block; margin-top: 8px; }
 .toast {
   position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); background: #111827;
   border: 1px solid var(--line); padding: 10px 16px; border-radius: 12px; font-size: 13px;
-  max-width: 92vw; z-index: 50;
+  max-width: 92vw; z-index: 50; user-select: text; -webkit-user-select: text;
 }
 
 /* Multi-view shell: Trade / Radar / Details / How it works.
