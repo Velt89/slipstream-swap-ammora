@@ -1139,6 +1139,9 @@ export default function App() {
             placeholder="Search name, symbol, or address…"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
+            autoCapitalize="none"
+            autoCorrect="off"
+            spellCheck={false}
           />
           <div className="tabs">
             {(
@@ -1212,7 +1215,7 @@ export default function App() {
           <div className="paste-box">
             <label>Trade a curve by address</label>
             <div className="paste-row">
-              <input placeholder="0x… curve address" value={paste} onChange={(e) => setPaste(e.target.value)} />
+              <input placeholder="0x… curve address" value={paste} onChange={(e) => setPaste(e.target.value)} autoCapitalize="none" autoCorrect="off" spellCheck={false} />
               <button className="btn secondary" onClick={() => void onPasteCurve()}>Load</button>
             </div>
             {pasteErr && <div className="alert bad">{pasteErr}</div>}
@@ -1309,7 +1312,7 @@ export default function App() {
                   <p className="small">MAX keeps 0.001 ETH back for gas. Native buys also reserve 0.0002 ETH for gas in the SDK plan check.</p>
                 )}
                 <label>Slippage tolerance (%)</label>
-                <input type="number" min={0} max={20} step={0.1} value={slippage} onChange={(e) => setSlippage(e.target.value)} disabled={!trading} />
+                <input type="number" inputMode="decimal" min={0} max={20} step={0.1} value={slippage} onChange={(e) => setSlippage(e.target.value)} disabled={!trading} />
                 {!slippageValid && <p className="small">Slippage must be 0–20% — using {slippagePctLabel}% until fixed.</p>}
 
                 <div className="quote-box">

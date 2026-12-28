@@ -134,7 +134,11 @@ label { font-size: 13px; color: var(--muted); display: block; margin-top: 8px; }
 .toast {
   position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); background: #111827;
   border: 1px solid var(--line); padding: 10px 16px; border-radius: 12px; font-size: 13px;
-  max-width: 92vw; z-index: 50; user-select: text; -webkit-user-select: text;
+  /* width:max-content is load-bearing: without it shrink-to-fit is capped
+     by the space right of left:50%, so a long toast (share link, error)
+     rendered as a 160px-wide, 166px-tall column on a 320px phone. */
+  width: max-content; max-width: min(92vw, 560px);
+  z-index: 50; user-select: text; -webkit-user-select: text;
 }
 
 /* Multi-view shell: Trade / Radar / Details / How it works.
@@ -229,8 +233,10 @@ label { font-size: 13px; color: var(--muted); display: block; margin-top: 8px; }
 .alert, .small, h2, h3, .token-main b, .token-meta, .result-card, .learn p,
 .kv span, .toast { overflow-wrap: anywhere; }
 .badge { max-width: 100%; overflow-wrap: anywhere; }
-/* Explorer links in kv rows were 11x17px tap targets. */
-.kv a { display: inline-block; padding: 8px 6px; margin: -8px -2px; }
+/* Explorer links in kv rows were 11x17px tap targets; 8px padding only
+   reached 22x33 (bare ↗) / 110x31 (address). 14x16 padding with negative
+   margins gives a ~44px-tall tap area without inflating the row. */
+.kv a { display: inline-block; padding: 14px 16px; margin: -14px -12px; }
 
 @media (max-width: 920px) {
   /* Compact header: brand sub-line + SDK badge pushed the swap card to
