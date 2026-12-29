@@ -168,14 +168,16 @@ const launchCreatedEvent = ammoraLaunchFactoryV4Abi.find(
   (x) => x.type === 'event' && x.name === 'LaunchCreated',
 ) as never
 
-async function enrichLaunch(a: {
+interface Candidate {
   token: Address
   curve: Address
   creator: Address
   configId: bigint
   blockNumber: bigint
   pasted?: boolean
-}): Promise<Launch> {
+}
+
+async function enrichLaunch(a: Candidate): Promise<Launch> {
   const [name, symbol, decimals, quoteReserve, baseReserve, migQ, migB, feeBps, statusCode] =
     await Promise.all([
       publicClient.readContract({ address: a.token, abi: erc20Abi, functionName: 'name' }).catch(() => 'Unknown'),
@@ -217,23 +219,42 @@ export interface DiscoveryResult {
   sourceNote: string
 }
 
-async function enrichAll(
-  items: { token: Address; curve: Address; creator: Address; configId: bigint; blockNumber: bigint }[],
-): Promise<Launch[]> {
+async function enrichAll(items: Candidate[], target = items.length): Promise<Launch[]> {
   const out: Launch[] = []
-  let pending = items
-  // All reads in parallel — viem batch transport collapses them into a few
-  // HTTP round trips. One retry pass for transient RPC drops; curves still
-  // unreadable are skipped, never invented.
-  for (let pass = 0; pass < 2 && pending.length > 0; pass++) {
-    if (pass > 0) await new Promise((r) => setTimeout(r, 1500))
-    const batch = await Promise.allSettled(pending.map((a) => enrichLaunch(a)))
-    const failed: typeof pending = []
-    batch.forEach((r, j) => {
-      if (r.status === 'fulfilled') out.push(r.value)
-      else failed.push(pending[j])
-    })
-    pending = failed
+  let tried = 0
+  // Enrich in batches of exactly the shortfall, backfilling from the
+  // rest of the candidate pool when curves drop out: the pool is already
+  // fetched (the newest log chunk alone held 159 launches on 2026-12-29,
+  // the Data API page up to 2x the target), so a transient RPC drop on
+  // a few curves must not shrink the radar below the target — or hide
+  // the curve closest to graduation — while older candidates sit unused.
+  // Backfill batches only run after failures, so the happy path costs
+  // exactly one batch. A batch with zero successes means a systemic RPC
+  // failure, not per-curve drops: stop instead of burning the pool (and
+  // a retry delay per batch) on candidates that will fail the same way.
+  while (out.length < target && tried < items.length) {
+    const batchItems = items.slice(tried, tried + (target - out.length))
+    tried += batchItems.length
+    const got = new Map<number, Launch>()
+    let pending = batchItems.map((item, idx) => ({ item, idx }))
+    // All reads in parallel — viem batch transport collapses them into a
+    // few HTTP round trips. One retry pass for transient RPC drops;
+    // curves still unreadable are skipped, never invented. Successes are
+    // re-ordered to candidate order: a curve that only landed on the
+    // retry pass must not sink below older launches in the list.
+    for (let pass = 0; pass < 2 && pending.length > 0; pass++) {
+      if (pass > 0) await new Promise((r) => setTimeout(r, 1500))
+      const batch = await Promise.allSettled(pending.map(({ item }) => enrichLaunch(item)))
+      const failed: typeof pending = []
+      batch.forEach((r, j) => {
+        if (r.status === 'fulfilled') got.set(pending[j].idx, r.value)
+        else failed.push(pending[j])
+      })
+      pending = failed
+    }
+    const batchOut = [...got.entries()].sort((a, b) => a[0] - b[0]).map(([, l]) => l)
+    out.push(...batchOut)
+    if (batchOut.length === 0) break
   }
   return out
 }
@@ -265,10 +286,19 @@ async function discoverViaDataApi(maxLaunches: number): Promise<Launch[]> {
       if (!res.nextCursor) break
       cursor = res.nextCursor
     }
+    const seen = new Set<string>()
     const candidates = items
       .filter((i) => i.protocolVersion === 4 && !i.blacklisted && isAddress(i.curveAddress))
       .sort((a, b) => Number(BigInt(b.createdBlock) - BigInt(a.createdBlock)))
-      .slice(0, maxLaunches)
+      // Pool is 2x the target so enrichAll can backfill dropped curves;
+      // duplicates would waste reads and double-list a curve.
+      .filter((i) => {
+        const key = i.curveAddress.toLowerCase()
+        if (seen.has(key)) return false
+        seen.add(key)
+        return true
+      })
+      .slice(0, maxLaunches * 2)
       .map((i) => ({
         token: i.address,
         curve: i.curveAddress,
@@ -277,7 +307,7 @@ async function discoverViaDataApi(maxLaunches: number): Promise<Launch[]> {
         blockNumber: BigInt(i.createdBlock),
       }))
     if (candidates.length === 0) throw new Error('Data API returned no V4 launches')
-    return enrichAll(candidates)
+    return enrichAll(candidates, maxLaunches)
   } finally {
     clearTimeout(timer)
   }
@@ -303,9 +333,6 @@ async function discoverViaLogScan(
   maxChunks: number,
   head: bigint,
   onProgress?: (scanned: number, found: number) => void,
-  // Newest chunk, prefetched while the Data API attempt was in flight
-  // (null if that prefetch failed — it is simply refetched below).
-  prefetchedNewest?: Promise<LaunchLog[] | null>,
 ): Promise<{ launches: Launch[]; scannedChunks: number; fromBlock: bigint }> {
   const logs: LaunchLog[] = []
   let chunks = 0
@@ -328,15 +355,7 @@ async function discoverViaLogScan(
       if (from === startBlock) break
       to = from - 1n
     }
-    const results = await Promise.allSettled(
-      ranges.map(async (r, i) => {
-        if (i === 0 && chunks === 0 && prefetchedNewest) {
-          const pre = await prefetchedNewest
-          if (pre) return pre
-        }
-        return fetchLaunchChunk(r.from, r.to)
-      }),
-    )
+    const results = await Promise.allSettled(ranges.map((r) => fetchLaunchChunk(r.from, r.to)))
     // Newest-first: a failed chunk is only fatal if the newer chunks do
     // not already hold maxLaunches — otherwise older history is moot and
     // must not fail (or silently gap) the newest-24 list.
@@ -358,14 +377,17 @@ async function discoverViaLogScan(
     waveTop = fromBlock - 1n
     waveSize = 6
   }
+  // Pool is 2x the target (already fetched — the newest chunk usually
+  // holds far more) so enrichAll can backfill curves that drop out on
+  // transient RPC failures instead of shrinking the radar.
   const recent = logs
-    .slice(-maxLaunches)
+    .slice(-maxLaunches * 2)
     .reverse()
     .map((log) => {
       const a = log.args as { token: Address; curve: Address; creator: Address; configId: bigint }
       return { ...a, blockNumber: log.blockNumber ?? 0n }
     })
-  return { launches: await enrichAll(recent), scannedChunks: chunks, fromBlock }
+  return { launches: await enrichAll(recent, maxLaunches), scannedChunks: chunks, fromBlock }
 }
 
 /**
@@ -382,38 +404,45 @@ export async function discoverLaunches(
   // it first serialised a full RPC round trip ahead of discovery.
   const headPromise = publicClient.getBlockNumber()
   headPromise.catch(() => {}) // awaited below; avoid unhandled rejection
-  // Prefetch the log scan's newest chunk during the Data API attempt: the
-  // API has been down since mid-Dec, and its 1.5s abort otherwise sits
-  // serially ahead of the fallback scan. If the API answers, this one
-  // getLogs is discarded; if it does not, the scan starts with its first
-  // (usually only) chunk already in flight or done.
-  const prefetchedNewest: Promise<LaunchLog[] | null> = headPromise
-    .then((head) => {
-      const startBlock = BigInt(deployment.startBlock ?? 0n)
-      const from = head - 9999n > startBlock ? head - 9999n : startBlock
-      return fetchLaunchChunk(from, head)
-    })
-    .catch(() => null)
+  // The log scan runs speculatively, concurrently with the Data API
+  // attempt — not just its newest chunk. The API has been down since
+  // mid-Dec, and its 1.5s abort otherwise sits serially ahead of the
+  // fallback's enrichment (~0.63s for 24 curves measured 2026-12-29),
+  // so first paint waited abort + enrich for no reason. If the API
+  // answers inside its window its result wins and the speculative scan
+  // (batched multicall reads) is discarded; if it does not, the scan is
+  // usually already done. Progress is buffered until the fallback is
+  // actually chosen, so the UI never claims a fallback that may not run.
+  let fallbackChosen = false
+  let bufferedProgress: [number, number] | null = null
+  const logScanPromise = headPromise.then((head) =>
+    discoverViaLogScan(maxLaunches, maxChunks, head, (c, f) => {
+      bufferedProgress = [c, f]
+      if (fallbackChosen) onProgress?.(c, f)
+    }),
+  )
+  logScanPromise.catch(() => {}) // awaited on the fallback path only
   try {
     onProgress?.(0, 0)
     const launches = await discoverViaDataApi(maxLaunches)
     if (launches.length === 0) throw new Error('Data API candidates could not be read on-chain')
-    const head = await headPromise
+    // Head is provenance only on this path: a failed head read must not
+    // throw away launches the API + on-chain enrichment already proved.
+    const head = await headPromise.catch(() => null)
     return {
       launches,
-      head,
+      head: head ?? launches.reduce((m, l) => (l.blockNumber > m ? l.blockNumber : m), 0n),
       source: 'data-api',
-      sourceNote: `Discovery: Ammora Data API (SDK AmmoraDataApiClient), ${launches.length} V4 launches; graduation/status/reserves re-read on-chain at head block ${head.toString()}.`,
+      sourceNote:
+        head !== null
+          ? `Discovery: Ammora Data API (SDK AmmoraDataApiClient), ${launches.length} V4 launches; graduation/status/reserves re-read on-chain at head block ${head.toString()}.`
+          : `Discovery: Ammora Data API (SDK AmmoraDataApiClient), ${launches.length} V4 launches; graduation/status/reserves re-read on-chain (head block read failed).`,
     }
   } catch (apiError) {
+    fallbackChosen = true
+    if (bufferedProgress) onProgress?.(bufferedProgress[0], bufferedProgress[1])
+    const { launches, scannedChunks, fromBlock } = await logScanPromise
     const head = await headPromise
-    const { launches, scannedChunks, fromBlock } = await discoverViaLogScan(
-      maxLaunches,
-      maxChunks,
-      head,
-      onProgress,
-      prefetchedNewest,
-    )
     return {
       launches,
       head,
