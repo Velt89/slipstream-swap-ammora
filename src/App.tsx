@@ -56,6 +56,18 @@ interface QuoteState {
   fill: AmmoraV4ExactInputFill
   /** Small-trade quote used as a spot-price estimate (labelled as estimate). */
   spotQuote: AmmoraV4ExactInputQuote | null
+  /** Curve state read alongside the quote. The discovery snapshot in
+   *  `selected` can be minutes old (reserves move with every trade, the
+   *  fee follows an anti-sniper schedule), so fee/reserve/graduation
+   *  numbers shown next to a live quote must come from here, not from
+   *  discovery. Null if the state read failed — display falls back. */
+  curveState: {
+    statusCode: number
+    feeBps: number
+    quoteReserve: bigint
+    baseReserve: bigint
+    migrationQuoteThreshold: bigint
+  } | null
   amountIn: bigint
   side: Side
   curve: string
@@ -634,7 +646,13 @@ export default function App() {
     try {
       const client = curveClient(selected.curve)
       const baseForQuote = side === 'sell'
-      const quote = await client.quoteExactInput(amountIn, baseForQuote)
+      // State alongside the quote (same head-ish moment): reserves and
+      // the scheduled fee move between discovery and quoting, and the
+      // slip/graduation math must not anchor on the stale snapshot.
+      const [quote, state] = await Promise.all([
+        client.quoteExactInput(amountIn, baseForQuote),
+        client.getState().catch(() => null),
+      ])
       const fill = classifyAmmoraV4ExactInputFill(quote, baseForQuote)
       // Spot estimate: a 1/1000-size trade on the same curve (labelled estimate).
       let spotQuote: AmmoraV4ExactInputQuote | null = null
@@ -643,7 +661,23 @@ export default function App() {
         spotQuote = await client.quoteExactInput(small, baseForQuote).catch(() => null)
       }
       if (seq !== quoteSeq.current) return
-      setQuoteState({ quote, fill, spotQuote, amountIn, side, curve: selected.curve })
+      setQuoteState({
+        quote,
+        fill,
+        spotQuote,
+        curveState: state
+          ? {
+              statusCode: state.status,
+              feeBps: state.currentFeeBps,
+              quoteReserve: state.quoteReserve,
+              baseReserve: state.baseReserve,
+              migrationQuoteThreshold: state.migrationQuoteThreshold,
+            }
+          : null,
+        amountIn,
+        side,
+        curve: selected.curve,
+      })
       setQuoteErr('')
     } catch (e) {
       if (seq !== quoteSeq.current) return
@@ -823,10 +857,34 @@ export default function App() {
     }
     setExecLog([])
     setExecResult(null)
+    // Slippage anchor: the minimum the user reviewed. Both plans below
+    // re-quote at plan time and derive their on-chain floor from that
+    // fresh quote, so without this check a price move during the
+    // approval wait would silently re-anchor protection to the worse
+    // price — the trade could send far below the reviewed minimum
+    // while still claiming the chosen slippage %. A fresh expected
+    // output below the reviewed minimum means the move already exceeds
+    // the tolerance: stop for re-review instead of sending. The fresh
+    // plan's own floor is also re-checked for the dust-zero case the
+    // displayed-quote guard cannot see (price fell after display).
+    const reviewedMinOut = minOut
+    const checkPlanQuote = (planQuote: { amountOut: bigint; minimumAmountOut: bigint }) => {
+      if (planQuote.amountOut === 0n || planQuote.minimumAmountOut === 0n) {
+        throw new Error(
+          'Fresh quote minimum received rounds to zero — not sending. Increase the amount or lower slippage, then re-quote.',
+        )
+      }
+      if (planQuote.amountOut < reviewedMinOut) {
+        throw new Error(
+          `Price moved beyond your ${slippagePctLabel}% slippage since the reviewed quote: fresh receive ≈ ${fmt(planQuote.amountOut, outDecimals)} ${outSymbol} is below the reviewed minimum ${fmt(reviewedMinOut, outDecimals)} ${outSymbol} — not sending. Re-quote and review the new price first.`,
+        )
+      }
+    }
     try {
       setExecStep('planning')
       log(`Planning ${side} via ${effectivePayAsset === 'ETH' ? 'native ETH router' : 'WETH directly on the curve'}…`)
       let plan = await buildPlan(amountIn, fill)
+      checkPlanQuote(plan.quote)
 
       // Exact-amount approvals only, in SDK-planned order (reset-to-zero first if flagged).
       for (const approval of plan.approvals) {
@@ -857,6 +915,7 @@ export default function App() {
         )
       }
       plan = await buildPlan(amountIn, freshFill)
+      checkPlanQuote(plan.quote)
       log(
         `Fresh quote: receive ≈ ${fmt(plan.quote.amountOut, outDecimals)} ${outSymbol}, min out ${fmt(plan.quote.minimumAmountOut, outDecimals)} after ${slippagePctLabel}% slippage${freshFill.kind === 'graduation-boundary' ? `, refund ≈ ${fmt(freshFill.refundableAmountIn, inDecimals)} ${inSymbol} unfilled at the graduation boundary` : ''}.`,
       )
@@ -1058,18 +1117,27 @@ export default function App() {
     return { effective, spot, impactPct }
   }, [activeQuote, selected, inDecimals, outDecimals, side])
 
+  // Quote-time curve state for display next to a live quote; the
+  // discovery snapshot is only a fallback (see QuoteState.curveState).
+  const liveCurve = activeQuote?.curveState ?? null
   const gradAfter = useMemo(() => {
     if (!selected || !activeQuote) return null
     // Fee is always quote-asset (WETH) denominated: buys add consumed-fee
-    // to the reserve, sells remove amountOut+fee from it.
+    // to the reserve, sells remove amountOut+fee from it. Anchor on the
+    // reserve read with the quote, not the discovery snapshot: other
+    // trades move the reserve (verified live 2026-12-30: top curve
+    // reserve fell 0.01872878 → 0.01862 WETH within minutes), so a
+    // stale base misstated both before and after graduation %.
+    const baseReserve = activeQuote.curveState?.quoteReserve ?? selected.quoteReserve
+    const threshold = activeQuote.curveState?.migrationQuoteThreshold ?? selected.migrationQuoteThreshold
     const delta =
       side === 'buy'
         ? activeQuote.fill.consumedAmountIn - activeQuote.quote.fee
         : -(activeQuote.quote.amountOut + activeQuote.quote.fee)
-    const after = selected.quoteReserve + delta
+    const after = baseReserve + delta
     return {
-      before: graduationPct(selected),
-      after: graduationPct({ quoteReserve: after > 0n ? after : 0n, migrationQuoteThreshold: selected.migrationQuoteThreshold }),
+      before: graduationPct({ quoteReserve: baseReserve, migrationQuoteThreshold: threshold }),
+      after: graduationPct({ quoteReserve: after > 0n ? after : 0n, migrationQuoteThreshold: threshold }),
     }
   }, [selected, activeQuote, side])
 
@@ -1323,7 +1391,7 @@ export default function App() {
                     <>
                       <div className="kv"><span>You receive (est.)</span><b>{fmt(activeQuote.quote.amountOut, outDecimals)} {outSymbol}</b></div>
                       <div className="kv"><span>Min. received after {slippagePctLabel}% slippage</span><b>{fmt(minOut, outDecimals)} {outSymbol}</b></div>
-                      <div className="kv"><span>Curve fee</span><b>{fmt(activeQuote.quote.fee, 18)} WETH ({(selected.feeBps / 100).toFixed(2)}%)</b></div>
+                      <div className="kv"><span>Curve fee</span><b>{fmt(activeQuote.quote.fee, 18)} WETH ({((liveCurve?.feeBps ?? selected.feeBps) / 100).toFixed(2)}%)</b></div>
                       <div className="kv"><span>Quote block</span><b>{activeQuote.quote.asOfBlock.toString()}</b></div>
                       {activeQuote.fill.kind === 'graduation-boundary' && (
                         <div className="alert good" style={{ marginTop: 10 }}>
@@ -1359,7 +1427,7 @@ export default function App() {
                           <b>Quote receives zero — not sent.</b> Increase the amount.
                         </div>
                       )}
-                      <p className="small">Quote auto-refreshes every 15s; the fresh re-plan before signing is authoritative.</p>
+                      <p className="small">Quote auto-refreshes every 15s. If the price moves beyond your slippage since this quote, the trade stops for re-review instead of sending at the worse price.</p>
                     </>
                   )}
                   {trading && quoteState && !activeQuote && !quoteErr && !amountError && <p className="small">Amount or side changed — re-quoting before this can be sent…</p>}
@@ -1485,14 +1553,14 @@ export default function App() {
 
               <div className="card details-card">
                 <h2>Curve details</h2>
-                <div className="kv"><span>Status</span><b>{statusLabel(selected.statusCode)} ({selected.statusCode})</b></div>
+                <div className="kv"><span>Status</span><b>{statusLabel(liveCurve?.statusCode ?? selected.statusCode)} ({liveCurve?.statusCode ?? selected.statusCode})</b></div>
                 <div className="kv"><span>Config</span><b>#{selected.configId.toString()}{selected.configId === 6n ? ' — BLOCKED' : ''}</b></div>
-                <div className="kv"><span>Quote reserve</span><b>{fmt(selected.quoteReserve, 18)} WETH</b></div>
-                <div className="kv"><span>Base reserve</span><b>{fmt(selected.baseReserve, selected.decimals)} {selected.symbol}</b></div>
-                <div className="kv"><span>Curve fee</span><b>{(selected.feeBps / 100).toFixed(2)}% ({selected.feeBps} bps, live)</b></div>
-                <div className="kv"><span>Migration quote threshold</span><b>{fmt(selected.migrationQuoteThreshold, 18)} WETH</b></div>
-                <div className="kv"><span>Graduation progress</span><b>{graduationPct(selected).toFixed(2)}%</b></div>
-                <div className="bar" style={{ margin: '10px 0' }}><i style={{ width: `${graduationPct(selected)}%` }} /></div>
+                <div className="kv"><span>Quote reserve</span><b>{fmt(liveCurve?.quoteReserve ?? selected.quoteReserve, 18)} WETH</b></div>
+                <div className="kv"><span>Base reserve</span><b>{fmt(liveCurve?.baseReserve ?? selected.baseReserve, selected.decimals)} {selected.symbol}</b></div>
+                <div className="kv"><span>Curve fee</span><b>{((liveCurve?.feeBps ?? selected.feeBps) / 100).toFixed(2)}% ({liveCurve?.feeBps ?? selected.feeBps} bps{liveCurve ? ', at quote' : ''})</b></div>
+                <div className="kv"><span>Migration quote threshold</span><b>{fmt(liveCurve?.migrationQuoteThreshold ?? selected.migrationQuoteThreshold, 18)} WETH</b></div>
+                <div className="kv"><span>Graduation progress</span><b>{graduationPct({ quoteReserve: liveCurve?.quoteReserve ?? selected.quoteReserve, migrationQuoteThreshold: liveCurve?.migrationQuoteThreshold ?? selected.migrationQuoteThreshold }).toFixed(2)}%</b></div>
+                <div className="bar" style={{ margin: '10px 0' }}><i style={{ width: `${graduationPct({ quoteReserve: liveCurve?.quoteReserve ?? selected.quoteReserve, migrationQuoteThreshold: liveCurve?.migrationQuoteThreshold ?? selected.migrationQuoteThreshold })}%` }} /></div>
                 <div className="kv"><span>Curve</span><b className="mono"><a href={explorerAddress(selected.curve)} target="_blank" rel="noreferrer">{shortAddr(selected.curve)} ↗</a></b></div>
                 <div className="kv"><span>Token</span><b className="mono"><a href={explorerAddress(selected.token)} target="_blank" rel="noreferrer">{shortAddr(selected.token)} ↗</a></b></div>
                 <div className="kv"><span>Creator</span><b className="mono"><a href={explorerAddress(selected.creator)} target="_blank" rel="noreferrer">{shortAddr(selected.creator)} ↗</a></b></div>
